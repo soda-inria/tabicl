@@ -968,7 +968,8 @@ class InferenceManager:
         inputs: OrderedDict[str, Any],
         auto_batch: bool = True,
         output_repeat: int = 1,
-    ) -> Tensor:
+        discard_output: bool = False,
+    ) -> Optional[Tensor]:
         """Execute forward pass with automatic batching and memory management.
 
         This method runs the provided forward function on the inputs, splitting
@@ -996,11 +997,16 @@ class InferenceManager:
             the output will be manipulated to create multiple derived outputs in
             subsequent operations (e.g. shuffled multiple times for feature ordering).
 
+        discard_output : bool, default=False
+            If True, the outputs are not gathered and ``None`` is returned. Use it
+            when ``forward_fn`` is run only to fill a ``KVCache`` input.
+
         Returns
         -------
-        Tensor
-            Combined output tensor from all batches, in the storage tier named by
-            the ``offload`` request:
+        Optional[Tensor]
+            ``None`` if ``discard_output=True``. Otherwise the combined output
+            tensor from all batches, in the storage tier named by the ``offload``
+            request:
 
             - ``None``: tensor on the execution device
             - ``"cpu"``: host tensor (pinned or regular)
@@ -1012,7 +1018,8 @@ class InferenceManager:
 
         # Non-batched execution
         if not auto_batch:
-            return self._run_forward(forward_fn, self._prepare_inputs(inputs))
+            out = self._run_forward(forward_fn, self._prepare_inputs(inputs))
+            return None if discard_output else out
 
         # Extract shape/dtype info
         first_value = next(iter(inputs.values()))
@@ -1057,6 +1064,8 @@ class InferenceManager:
         # Single batch case
         if batch_size >= total_bs:
             out = self._run_forward(forward_fn, self._prepare_inputs(inputs))
+            if discard_output:
+                return None
             if mode is None:
                 return out
             if mode in (OffloadMode.CPU, OffloadMode.CPU_NOPIN):
@@ -1066,13 +1075,16 @@ class InferenceManager:
             outputs.flush()
             return outputs.tensor
 
-        outputs, _ = self._allocate_output_buffer(mode, tuple(output_shape), input_dtype)
+        outputs = None
+        if not discard_output:
+            outputs, _ = self._allocate_output_buffer(mode, tuple(output_shape), input_dtype)
 
         # Async copy stages accelerator-to-host movement; a CPU run writes host
         # memory directly, so it has nothing to stage.
         async_copy: Optional[AsyncCopyManager] = None
         if (
             self.use_async
+            and not discard_output
             and mode in (OffloadMode.CPU, OffloadMode.CPU_NOPIN, OffloadMode.DISK)
             and self.exe_device.type != "cpu"
         ):
@@ -1107,6 +1119,10 @@ class InferenceManager:
                         # pre-allocate zero tensors with the full batch dimensions.
                         original_cache.preallocate(batch_cache, tuple(batch_dims), device=self.exe_device)
                     original_cache[indices] = batch_cache
+
+            if discard_output:
+                del out, batch_dict
+                continue
 
             if mode is None:
                 outputs[indices] = out
