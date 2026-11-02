@@ -918,6 +918,18 @@ class InferenceManager:
         info.update({"path": path, "storage_dtype": str(storage_dtype)})
         return disk_tensor, info
 
+    def allocate_output(self, shape: Tuple[int, ...], dtype: torch.dtype) -> Tensor:
+        """Allocate an uninitialized output in the storage tier named by ``offload``.
+
+        Use it to assemble one output from several calls, e.g. one per chunk of
+        rows, so that the tier applies to the full output rather than to each part.
+        """
+        if not self._is_configured:
+            raise RuntimeError("InferenceManager must be configured before allocating outputs. Call configure() first.")
+
+        out, _ = self._allocate_output_buffer(self.offload_mode, tuple(shape), dtype)
+        return out.tensor if isinstance(out, DiskTensor) else out
+
     def _to_exe_device(self, tensor: Tensor) -> Tensor:
         """Move tensor to execution device if not already there.
 

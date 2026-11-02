@@ -231,6 +231,22 @@ def test_discard_output_keeps_cache_side_effects(device, monkeypatch):
     torch.testing.assert_close(cache.kv[0].value.cpu(), features.unsqueeze(-3) * 3)
 
 
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("offload", [None, "disk"])
+def test_allocate_output_follows_offload(device, offload, tmp_path):
+    """``allocate_output`` allocates in the storage tier named by ``offload``."""
+    skip_if_device_unusable(device)
+
+    mgr = InferenceManager(enc_name="tf_row", out_dim=4)
+    mgr.configure(device=device, offload=offload, disk_offload_dir=str(tmp_path), disk_cleanup=False)
+
+    out = mgr.allocate_output((2, 3, 4), torch.float32)
+
+    assert out.shape == (2, 3, 4) and out.dtype == torch.float32
+    assert out.device.type == ("cpu" if offload == "disk" else device)
+    assert len(list(tmp_path.iterdir())) == int(offload == "disk")
+
+
 @pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS not available")
 def test_mps_path_uses_run_forward_and_amp():
     """MPS must not take the old CPU-like early return; AMP should engage."""
