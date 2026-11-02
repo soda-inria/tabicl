@@ -294,6 +294,31 @@ def test_chunked_column_embeddings_stay_small(monkeypatch):
     assert max(seen_rows) == 7
 
 
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("offload", [None, "disk"])
+def test_chunked_row_representations_are_placed_once(device, offload, tmp_path, monkeypatch):
+    """``offload`` of ROW_CONFIG places the representations of all rows, not of each chunk."""
+    skip_if_device_unusable(device)
+    model = _make_model().to(device)
+    _force_multi_batch(model, monkeypatch)
+    X, y_train = _make_data()
+    config = _config(device, row_chunk_size=7)
+    config.ROW_CONFIG.update({"offload": offload, "disk_offload_dir": str(tmp_path), "disk_cleanup": False})
+
+    with torch.no_grad():
+        embeddings = model.col_embedder(X, y_train=y_train, mgr_config=config.COL_CONFIG)
+        expected = model.row_interactor(embeddings, mgr_config=_config(device).ROW_CONFIG)
+        representations = model._embed_rows_chunked(
+            X, col_cache=KVCache(), row_chunk_size=7, y_train=y_train, inference_config=config
+        )
+
+    assert representations.device.type == ("cpu" if offload == "disk" else device)
+    # A single memory-mapped file holds all rows, rather than one per chunk
+    assert len(list(tmp_path.iterdir())) == int(offload == "disk")
+    assert config.ROW_CONFIG.offload == offload
+    torch.testing.assert_close(representations.cpu(), expected.cpu())
+
+
 def test_row_chunk_size_validation():
     with pytest.raises(ValueError, match="ROW_CHUNK_SIZE"):
         InferenceConfig(ROW_CHUNK_SIZE=0)
