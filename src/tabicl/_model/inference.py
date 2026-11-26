@@ -8,7 +8,6 @@ import psutil
 import warnings
 import weakref
 import itertools
-from contextlib import contextmanager
 from enum import Enum, auto
 from dataclasses import dataclass
 from collections import OrderedDict
@@ -23,16 +22,12 @@ from torch import Tensor
 from .kv_cache import KVCache
 from .attention import flash_attn3_toggle
 from ._cgroup_memory import _cgroup_memory_headroom
-from .._torch_devices import device_uses_unified_host_memory, resolve_torch_device
+from .._torch_devices import resolve_torch_device
 
 
 # torch.OutOfMemoryError only exists from torch 2.4; earlier versions name it torch.cuda.OutOfMemoryError.
 _OutOfMemoryError = getattr(torch, "OutOfMemoryError", torch.cuda.OutOfMemoryError)
 
-
-# Fixed base of the auto-batching memory budget, in MB. Accelerator batch sizing targets
-# ``_BASE_BUDGET_MB + memory_fraction * total_device_memory``. Deliberately not configurable.
-_BASE_BUDGET_MB = 1024.0
 
 # Process-wide cache of total device memory in MB, keyed by execution device. Total memory
 # is a static property of the device, so a full prediction -- one ``InferenceManager`` per
@@ -622,8 +617,8 @@ class InferenceManager:
     Key Features
     ------------
     1. Automatic Batch Size Estimation: Estimates safe batch sizes against a
-       device memory budget (1024 MB plus a fraction of total device memory) using
-       pre-computed memory coefficients from profiling.
+       device memory budget (a flat base plus a fraction of total device memory)
+       using pre-computed memory coefficients from profiling.
 
     2. Multi-dimensional Batching: Splits large inputs into smaller batches
        across multiple batch dimensions, processing them sequentially.
@@ -684,7 +679,7 @@ class InferenceManager:
     def configure(
         self,
         memory_fraction: float = 0.10,
-        unified_memory_safety_factor: float = 0.5,
+        base_budget_mb: float = 1024.0,
         offload: Union[bool, Literal["auto", "gpu", "cpu", "disk"], OffloadMode] = "auto",
         auto_offload_threshold: float = 0.5,
         device: Optional[Union[str, torch.device]] = None,
@@ -711,16 +706,19 @@ class InferenceManager:
         Parameters
         ----------
         memory_fraction : float, default=0.10
-            Fraction of the device's **total** memory that is added to a fixed 1024 MB base
-            to form the auto-batching memory budget (``1024 MB + memory_fraction * total``).
-            The budget is a static property of the device: it is not compared against the
+            Fraction of the device's **total** memory that is added to the
+            ``base_budget_mb`` base to form the auto-batching memory budget
+            (``base_budget_mb + memory_fraction * total``). The budget is a static
+            property of the device: it is not compared against the
             free memory left at prediction time. Larger values use more of the device and
             leave less headroom for other allocations; a value that overshoots is caught by
             the out-of-memory retry, which halves the batch size.
 
-        unified_memory_safety_factor : float, default=0.5
-            Fraction (0-1) of the available host RAM that device allocations may
-            use on devices that share memory with the host (integrated GPUs, MPS).
+        base_budget_mb : float, default=1024.0
+            Flat term of the auto-batching memory budget, in MB. It leaves room for
+            fixed overheads that do not scale with the device. The same formula
+            (``base_budget_mb + memory_fraction * total device memory``) applies to
+            every device class, including integrated GPUs and MPS.
 
         offload : Union[bool, str, OffloadMode], default="auto"
             Where to store output tensors during inference:
@@ -735,7 +733,7 @@ class InferenceManager:
         auto_offload_threshold : float, default=0.5
             Share of the auto-batching memory budget (0-1) that an output may occupy
             while staying on the device. Only used when ``offload="auto"``. Outputs
-            larger than this fraction of ``1024 MB + memory_fraction * total device
+            larger than this fraction of ``base_budget_mb + memory_fraction * total device
             memory`` are offloaded to CPU or disk.
 
         device : Optional[str or torch.device], default=None
@@ -804,7 +802,7 @@ class InferenceManager:
             can improve throughput but increase memory usage for pinned buffers.
         """
         self.memory_fraction = float(memory_fraction)
-        self.unified_memory_safety_factor = float(unified_memory_safety_factor)
+        self.base_budget_mb = float(base_budget_mb)
         self.auto_offload_threshold = float(auto_offload_threshold)
         self.use_amp = bool(use_amp)
         self.use_fa3 = bool(use_fa3)
@@ -833,53 +831,12 @@ class InferenceManager:
         # Setup device
         self.exe_device = resolve_torch_device(device)
 
-        # Whether the device allocates from host RAM (conservatively set to True if unknown).
-        self._unified_host = device_uses_unified_host_memory(self.exe_device)
-
         # Initialize buffer pool
         self._buffer_pool = PinnedBufferPool()
 
         # Total device memory is cached process-wide, keyed by ``exe_device``: there is no
         # per-instance copy to reset here, so re-configuring does not force another query.
         self._is_configured = True
-
-    @contextmanager
-    def _cap_allocator_to_host_memory(self):
-        """Limit the device allocator to the usable host RAM.
-
-        On integrated CUDA/XPU GPUs, device memory is host RAM, of which inference may
-        use the ``unified_memory_safety_factor`` share. Capping the allocator
-        makes an oversized allocation raise ``torch.OutOfMemoryError``, which the
-        batching loop recovers from, instead of exhausting system memory. The previous
-        limit is restored on exit. Devices that cannot be classified are capped too. MPS
-        is not, because its limit cannot be read back.
-        """
-        if self.exe_device.type == "mps" or not self._unified_host:
-            yield
-            return
-
-        backend_api = self._get_device_backend_api()
-        get_fraction = getattr(backend_api, "get_per_process_memory_fraction", None)
-        set_fraction = getattr(backend_api, "set_per_process_memory_fraction", None)
-        if not (callable(get_fraction) and callable(set_fraction)):
-            warnings.warn(
-                f"torch {torch.__version__} cannot limit {self.exe_device.type} allocations, so "
-                "inference on an integrated GPU can exhaust host memory.",
-                RuntimeWarning,
-                stacklevel=3,
-            )
-            yield
-            return
-
-        total = backend_api.get_device_properties(self.exe_device).total_memory
-        host_free = self.get_available_cpu_memory() * self.unified_memory_safety_factor * 1024 * 1024
-        allowed = backend_api.memory_reserved(self.exe_device) + host_free
-        previous = get_fraction(self.exe_device)
-        set_fraction(min(previous, allowed / total), self.exe_device)
-        try:
-            yield
-        finally:
-            set_fraction(previous, self.exe_device)
 
     def _normalize_offload(self, offload: Any) -> OffloadMode:
         """Normalize various offload specifications to OffloadMode."""
@@ -968,67 +925,6 @@ class InferenceManager:
         """Return whether the tensor is already on the configured execution device."""
         return isinstance(tensor, torch.Tensor) and devices_match(tensor.device, self.exe_device)
 
-    def get_available_gpu_memory(self) -> float:
-        """Get available GPU memory in MB.
-
-        When the device may share host RAM, this is also capped by the usable host RAM
-        (see ``unified_memory_safety_factor``).
-        """
-        free_mb = self._device_free_mb()
-        if self._unified_host:
-            free_mb = min(free_mb, self.get_available_cpu_memory() * self.unified_memory_safety_factor)
-        return max(0.0, free_mb)
-
-    def _device_free_mb(self) -> float:
-        """Get the device's own free memory in MB.
-
-        Synchronizes device operations and clears cache before checking to get
-        an accurate reading of available memory.
-
-        Backends that expose ``mem_get_info`` (CUDA, XPU) use that API. On MPS,
-        which does not provide ``mem_get_info``, free memory is approximated as
-        ``recommended_max_memory - current_allocated_memory`` so that
-        auto-batching can still run.
-
-        Returns
-        -------
-        float
-            Available GPU memory in megabytes, or 0.0 if the selected backend
-            does not expose memory information.
-        """
-        backend_api = self._get_device_backend_api()
-        if backend_api is None:
-            return 0.0
-
-        synchronize = getattr(backend_api, "synchronize", None)
-        if callable(synchronize):
-            synchronize()
-
-        self._empty_backend_cache(backend_api)
-
-        mem_get_info = getattr(backend_api, "mem_get_info", None)
-        if callable(mem_get_info):
-            try:
-                free_mem, _ = mem_get_info(self.exe_device)
-            except TypeError:
-                # Some backends may expose mem_get_info() without a device argument.
-                free_mem, _ = mem_get_info()
-            except Exception:
-                return 0.0
-            return free_mem / (1024 * 1024)
-
-        # MPS (and similar) fallback without mem_get_info.
-        recommended = getattr(backend_api, "recommended_max_memory", None)
-        current = getattr(backend_api, "current_allocated_memory", None)
-        if callable(recommended) and callable(current):
-            try:
-                free_mem = recommended() - current()
-            except Exception:
-                return 0.0
-            return max(0.0, free_mem) / (1024 * 1024)
-
-        return 0.0
-
     def _query_total_device_memory_mb(self) -> float:
         """Total memory of the execution device in MB, or 0.0 if unknown.
 
@@ -1087,23 +983,14 @@ class InferenceManager:
     def get_batch_memory_budget(self) -> float:
         """Memory budget (MB) the auto-batching estimate targets.
 
-        ``_BASE_BUDGET_MB + memory_fraction * total device memory``. The base term
+        ``base_budget_mb + memory_fraction * total device memory`` for every device
+        class -- discrete accelerators, integrated GPUs and MPS alike. The base term
         leaves room for fixed overheads; the fraction term scales with the device.
-        On a discrete accelerator the figure is static for a given device and
-        configuration -- it is never clamped against the free memory observed at
-        prediction time.
-
-        A device that allocates from host RAM (integrated GPU, MPS) additionally
-        caps the budget at what is actually available to it: the free memory as
-        computed by ``get_available_gpu_memory``, which itself limits device
-        allocations to ``unified_memory_safety_factor`` of the usable host RAM.
+        The figure is static for a given device and configuration -- it is never
+        clamped against the free memory observed at prediction time, and the sizing
+        path never synchronizes the device or flushes the allocator cache.
         """
-        budget_mb = _BASE_BUDGET_MB + self.memory_fraction * self.get_total_device_memory()
-        if self._unified_host is not False:
-            available_mb = self.get_available_gpu_memory()
-            if available_mb > 0:
-                budget_mb = min(budget_mb, available_mb)
-        return budget_mb
+        return self.base_budget_mb + self.memory_fraction * self.get_total_device_memory()
 
     def get_available_disk_space(self, path: Optional[str]) -> float:
         """Get available disk space at the specified path in MB.
@@ -1157,10 +1044,8 @@ class InferenceManager:
 
         Uses pre-computed memory coefficients from profiling to estimate how many
         elements fit in the batching budget, which is
-        ``1024 MB + memory_fraction * total device memory`` -- a static property of
-        a discrete device, not a live free-memory reading. Devices that share memory
-        with the host are additionally capped at what is available to them (see
-        ``get_batch_memory_budget``).
+        ``base_budget_mb + memory_fraction * total device memory`` -- a static property
+        of the device for every device class, not a live free-memory reading.
 
         Parameters
         ----------
@@ -1235,14 +1120,14 @@ class InferenceManager:
     ) -> Tuple[OffloadMode, OffloadReason]:
         """Resolve actual offload mode, returns (mode, reason).
 
-        A requested mode is used if it fits; AUTO starts with GPU (if within threshold).
-        Otherwise, modes fall back:
-        - on discrete GPUs: GPU -> CPU -> DISK -> CPU (swap as last resort).
-        - on other devices, where CPU memory may be the same RAM: GPU -> DISK -> GPU
-          (as last resort). CPU is only used when requested.
+        For user-requested modes, the requested mode is used if it fits.
+        Otherwise, modes fall back: GPU -> CPU -> DISK -> CPU(swap as last resort).
+
+        For AUTO mode, the priority is:
+            GPU (if within threshold) -> CPU -> DISK -> CPU(swap as last resort).
 
         Note: ``gpu_free_mb`` is the static auto-batching budget
-        (``1024 MB + memory_fraction * total device memory``), so AUTO decisions are
+        (``base_budget_mb + memory_fraction * total device memory``), so AUTO decisions are
         budget-based.
 
         Note: CPU mode can use either pinned or non-pinned memory.
@@ -1261,7 +1146,8 @@ class InferenceManager:
         cpu_fits = output_mb <= safe_cpu_mb
         disk_fits = has_disk and output_mb <= safe_disk_mb
 
-        # User-requested mode: if it does not fit, downgrade one tier at a time (see docstring).
+        # User-requested mode with cascading fallback
+        # If the requested mode fails, downgrade one tier at a time: GPU -> CPU -> DISK -> CPU (swap as last resort)
         if self.offload_mode != OffloadMode.AUTO:
             requested = self.offload_mode
 
@@ -1270,18 +1156,13 @@ class InferenceManager:
                     return OffloadMode.GPU, OffloadReason(
                         "user_gpu_fits", f"{output_mb:.0f}MB <= {gpu_free_mb:.0f}MB device budget"
                     )
-                elif cpu_fits and not self._unified_host:
+                elif cpu_fits:
                     return OffloadMode.CPU, OffloadReason("user_gpu_fails", "gpu (requested) tight -> cpu")
                 elif disk_fits:
-                    skipped = "" if self._unified_host else ", cpu tight"
-                    return OffloadMode.DISK, OffloadReason("user_gpu_fails", f"gpu (requested) tight{skipped} -> disk")
-                elif not self._unified_host:
+                    return OffloadMode.DISK, OffloadReason("user_gpu_fails", "gpu (requested) tight, cpu tight -> disk")
+                else:
                     return OffloadMode.CPU, OffloadReason(
                         "user_gpu_fails", "gpu (requested) tight, cpu tight, disk tight -> cpu (swap)"
-                    )
-                else:
-                    return OffloadMode.GPU, OffloadReason(
-                        "user_gpu_fails", "gpu (requested) tight, but no other offload option available"
                     )
 
             if requested == OffloadMode.CPU:
@@ -1307,12 +1188,8 @@ class InferenceManager:
                     return OffloadMode.DISK, OffloadReason(
                         "user_disk_fits", f"{output_mb:.0f}MB <= {safe_disk_mb:.0f}MB safe disk free"
                     )
-                elif not self._unified_host:
-                    return OffloadMode.CPU, OffloadReason("user_disk_fails", "disk (requested) tight -> cpu (swap)")
                 else:
-                    return OffloadMode.GPU, OffloadReason(
-                        "user_disk_fails", "disk (requested) tight -> falling back to gpu"
-                    )
+                    return OffloadMode.CPU, OffloadReason("user_disk_fails", "disk (requested) tight -> cpu (swap)")
 
         # AUTO mode
         output_pct = output_mb / max(gpu_free_mb, 1e-6) if has_gpu else 1.0
@@ -1324,20 +1201,17 @@ class InferenceManager:
                 f"{output_mb:.0f}MB <= {self.auto_offload_threshold * gpu_free_mb:.0f}MB "
                 f"({self.auto_offload_threshold:.0%} of the device budget)",
             )
-        elif cpu_fits and not self._unified_host:
+        elif cpu_fits:
             return OffloadMode.CPU, OffloadReason(
                 "auto_cpu_fits", f"gpu tight -> cpu ({output_mb:.0f}MB <= {safe_cpu_mb:.0f}MB safe cpu free)"
             )
         elif disk_fits:
-            skipped = "" if self._unified_host else ", cpu tight"
             return OffloadMode.DISK, OffloadReason(
                 "auto_disk_fits",
-                f"gpu tight{skipped} -> disk ({output_mb:.0f}MB <= {safe_disk_mb:.0f}MB safe disk free)",
+                f"gpu tight, cpu tight -> disk ({output_mb:.0f}MB <= {safe_disk_mb:.0f}MB safe disk free)",
             )
-        elif not self._unified_host:
+        else:
             return OffloadMode.CPU, OffloadReason("auto_cpu_swap", "gpu tight, cpu tight, disk tight -> cpu (swap)")
-
-        return OffloadMode.GPU, OffloadReason("auto_gpu_fallback", "gpu tight, but no other offload option available")
 
     def _allocate_output_buffer(
         self,
@@ -1355,20 +1229,13 @@ class InferenceManager:
                 return out, info
             except RuntimeError as e:
                 info["alloc_error"] = str(e)
-                if not self._unified_host:
-                    mode = OffloadMode.CPU
-                elif self.disk_offload_dir is not None:
-                    mode = OffloadMode.DISK
-                else:
-                    raise RuntimeError(
-                        f"Not enough memory for the {output_mb:.0f} MB {self.enc_name} output. "
-                        "Set `disk_offload_dir` to store outputs on disk."
-                    ) from e
+                # Fallback to CPU
+                mode = OffloadMode.CPU
 
         if mode == OffloadMode.CPU:
             try:
-                # Only use pinned memory for smaller allocations and only on discrete GPUs.
-                use_pinned = output_mb <= self.max_pinned_memory_mb and not self._unified_host
+                # Only use pinned memory for smaller allocations
+                use_pinned = output_mb <= self.max_pinned_memory_mb
                 if self.verbose and not use_pinned:
                     print(
                         f"  Using regular (non-pinned) CPU memory for {output_mb:.0f}MB output (max_pinned={self.max_pinned_memory_mb:.0f}MB)"
@@ -1501,7 +1368,7 @@ class InferenceManager:
         - For CPU execution, batching is not supported and the forward runs once
           via ``_run_forward`` (optional AMP + input preparation).
         - Accelerator backends use auto-batching and OOM recovery. Batch sizes come from
-          a static device memory budget (``1024 MB + memory_fraction * total device
+          a static device memory budget (``base_budget_mb + memory_fraction * total device
           memory``, total read once per device for the process), never from a live
           free-memory query.
         - When OOM occurs, batch size is halved and inference is retried.
@@ -1510,8 +1377,7 @@ class InferenceManager:
         if not self._is_configured:
             raise RuntimeError("InferenceManager must be configured before running inference. Call configure() first.")
 
-        with self._cap_allocator_to_host_memory():
-            return self._call(forward_fn, inputs, auto_batch, output_repeat)
+        return self._call(forward_fn, inputs, auto_batch, output_repeat)
 
     def _call(
         self,
@@ -1546,7 +1412,7 @@ class InferenceManager:
 
         if self.verbose:
             print(
-                f"\nBatch memory budget: {budget_mb / 1024:.2f}GB (1024MB + {self.memory_fraction} * total device memory), "
+                f"\nBatch memory budget: {budget_mb / 1024:.2f}GB ({self.base_budget_mb:.0f}MB + {self.memory_fraction} * total device memory), "
                 f"seq_len: {seq_len}, estimated batch size for {self.enc_name}: {batch_size}"
             )
 
