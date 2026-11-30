@@ -63,7 +63,7 @@ def test_oom_at_minimum_batch_size_mentions_host_ram(monkeypatch, device, n_rows
     skip_if_device_unusable(device)
     mgr = InferenceManager(enc_name="tf_icl", out_dim=3)
     mgr.configure(device=device)
-    monkeypatch.setattr(mgr, "_unified_host", True)
+    monkeypatch.setattr(mgr, "_shares_host_memory", True)
 
     def forward(x):
         raise torch.OutOfMemoryError("simulated")
