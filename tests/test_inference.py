@@ -370,6 +370,7 @@ def test_call_runs_forward_under_allocator_cap(monkeypatch):
 @pytest.mark.parametrize(
     ("unified_host", "offload", "disk_free_mb", "expected"),
     [
+        (False, "auto", 0.0, OffloadMode.CPU),
         (True, "auto", 0.0, OffloadMode.GPU),
         (True, "auto", 10_000.0, OffloadMode.DISK),
         (True, "gpu", 0.0, OffloadMode.GPU),
@@ -378,10 +379,11 @@ def test_call_runs_forward_under_allocator_cap(monkeypatch):
         (None, "auto", 0.0, OffloadMode.GPU),
     ],
 )
-def test_offload_mode_on_shared_memory_gpu(monkeypatch, tmp_path, unified_host, offload, disk_free_mb, expected):
-    """On an integrated or unclassified GPU, CPU memory may be the same RAM and is only used on request.
+def test_offload_mode_depends_on_device_memory(monkeypatch, tmp_path, unified_host, offload, disk_free_mb, expected):
+    """Only a discrete GPU falls back to CPU memory; elsewhere it may be the same RAM and is only used on request.
 
-    A tight device or a full disk therefore falls back to disk when there is room, or to the device.
+    On an integrated or unclassified GPU, a tight device or a full disk falls back to disk when
+    there is room, or to the device.
     """
     mgr = InferenceManager(enc_name="tf_col", out_dim=4)
     mgr.configure(device="xpu", offload=offload, disk_offload_dir=str(tmp_path))
@@ -393,13 +395,13 @@ def test_offload_mode_on_shared_memory_gpu(monkeypatch, tmp_path, unified_host, 
     assert mode is expected
 
 
-def test_auto_offload_keeps_cpu_on_mps():
-    """MPS manages its shared memory itself, so a tight device still offloads to CPU memory."""
+def test_auto_offload_skips_cpu_on_mps():
+    """MPS shares memory with the host, so a tight device does not offload to CPU memory."""
     mgr = InferenceManager(enc_name="tf_col", out_dim=4)
     mgr.configure(device="mps")
 
     mode, _ = mgr._resolve_offload_mode(output_mb=600.0, gpu_free_mb=500.0, cpu_free_mb=8000.0, disk_free_mb=10_000.0)
-    assert mode is OffloadMode.CPU
+    assert mode is OffloadMode.GPU
 
 
 @pytest.mark.parametrize("device", ["xpu", "mps"])

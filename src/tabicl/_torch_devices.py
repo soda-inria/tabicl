@@ -110,20 +110,21 @@ def resolve_torch_device(device: Optional[Union[str, torch.device]] = None) -> t
 def device_uses_unified_host_memory(device: Union[str, torch.device]) -> bool | None:
     """Return whether accelerator memory is the same physical pool as host RAM.
 
-    MPS always is, and CPU or unavailable backends never are. CUDA and XPU use the
-    device's integrated-GPU flag. Returns ``None`` with a warning when that flag is
-    missing (XPU before torch 2.13).
+    MPS always is, and CPU never. Other backends are classified by the integrated-GPU
+    flag of their device properties. Returns ``None`` when the device cannot be
+    classified, with a warning when its properties have no such flag (XPU before
+    torch 2.13).
     """
     device = torch.device(device)
     if device.type == "mps":
         return True
-    if device.type not in ("cuda", "xpu"):
+    if device.type == "cpu":
         return False
 
     try:
         props = getattr(torch, device.type).get_device_properties(device)
-    except Exception:  # backend not built or not available
-        return False
+    except Exception:  # backend not available, or without device properties
+        return None
 
     # CUDA names the flag ``is_integrated``, XPU ``is_integrated_gpu``.
     for name in ("is_integrated", "is_integrated_gpu"):

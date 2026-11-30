@@ -30,3 +30,13 @@ def test_unified_detection_matches_device_properties(device_backend, flag):
     if not hasattr(props, flag):
         pytest.skip(f"{device_backend} device properties do not expose {flag}")
     assert device_uses_unified_host_memory(device_backend) is bool(getattr(props, flag))
+
+
+def test_unified_detection_for_other_backends(monkeypatch):
+    """Any backend whose device properties expose an integrated-GPU flag is classified; others are unknown."""
+    props = SimpleNamespace(is_integrated=True)
+    monkeypatch.setattr(torch, "hpu", SimpleNamespace(get_device_properties=lambda _: props), raising=False)
+    assert device_uses_unified_host_memory("hpu") is True
+
+    monkeypatch.setattr(torch, "hpu", SimpleNamespace(), raising=False)
+    assert device_uses_unified_host_memory("hpu") is None
