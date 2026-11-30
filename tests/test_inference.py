@@ -384,6 +384,8 @@ def test_offload_mode_depends_on_device_memory(monkeypatch, tmp_path, unified_ho
 
     On an integrated or unclassified GPU, a tight device or a full disk falls back to disk when
     there is room, or to the device.
+
+    Non-regression test for https://github.com/soda-inria/tabicl/pull/193.
     """
     mgr = InferenceManager(enc_name="tf_col", out_dim=4)
     mgr.configure(device="xpu", offload=offload, disk_offload_dir=str(tmp_path))
