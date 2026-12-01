@@ -23,7 +23,7 @@ from torch import Tensor
 from .kv_cache import KVCache
 from .attention import flash_attn3_toggle
 from ._cgroup_memory import _cgroup_memory_headroom
-from .._torch_devices import device_shares_host_memory, resolve_torch_device
+from .._torch_devices import device_uses_unified_host_memory, resolve_torch_device
 
 
 # torch.OutOfMemoryError only exists from torch 2.4; earlier versions name it torch.cuda.OutOfMemoryError.
@@ -811,19 +811,13 @@ class InferenceManager:
         # Setup device
         self.exe_device = resolve_torch_device(device)
 
-        # False only on devices known to have memory of their own, such as discrete GPUs.
-        self._shares_host_memory = device_shares_host_memory(self.exe_device)
+        # Whether the device allocates from host RAM (conservatively set to True if unknown).
+        self._unified_host = device_uses_unified_host_memory(self.exe_device)
 
         # Initialize buffer pool
         self._buffer_pool = PinnedBufferPool()
 
         self._is_configured = True
-
-    def _out_of_memory_hint(self) -> str:
-        """Suggestion to append to out-of-memory errors on devices that may share host RAM."""
-        if not self._shares_host_memory:
-            return ""
-        return " An integrated GPU allocates from host RAM: close other applications to free memory."
 
     @contextmanager
     def _cap_allocator_to_host_memory(self):
@@ -836,7 +830,7 @@ class InferenceManager:
         limit is restored on exit. Devices that cannot be classified are capped too. MPS
         is not, because its limit cannot be read back.
         """
-        if self.exe_device.type == "mps" or not self._shares_host_memory:
+        if self.exe_device.type == "mps" or not self._unified_host:
             yield
             return
 
@@ -844,14 +838,12 @@ class InferenceManager:
         get_fraction = getattr(backend_api, "get_per_process_memory_fraction", None)
         set_fraction = getattr(backend_api, "set_per_process_memory_fraction", None)
         if not (callable(get_fraction) and callable(set_fraction)):
-            if self.exe_device.type in ("cuda", "xpu"):
-                warnings.warn(
-                    f"torch {torch.__version__} cannot limit {self.exe_device.type} allocations, so "
-                    "inference on an integrated GPU can exhaust host memory. Upgrade torch "
-                    "(2.6 or later for CUDA, 2.10 or later for XPU).",
-                    RuntimeWarning,
-                    stacklevel=3,
-                )
+            warnings.warn(
+                f"torch {torch.__version__} cannot limit {self.exe_device.type} allocations, so "
+                "inference on an integrated GPU can exhaust host memory.",
+                RuntimeWarning,
+                stacklevel=3,
+            )
             yield
             return
 
@@ -959,7 +951,7 @@ class InferenceManager:
         (see ``unified_memory_safety_factor``).
         """
         free_mb = self._device_free_mb()
-        if self._shares_host_memory:
+        if self._unified_host:
             free_mb = min(free_mb, self.get_available_cpu_memory() * self.unified_memory_safety_factor)
         return max(0.0, free_mb)
 
@@ -1108,15 +1100,11 @@ class InferenceManager:
     ) -> Tuple[OffloadMode, OffloadReason]:
         """Resolve actual offload mode, returns (mode, reason).
 
-        For user-requested modes, the requested mode is used if it fits.
-        Otherwise, modes fall back: GPU -> CPU -> DISK -> CPU(swap as last resort).
-
-        For AUTO mode, the priority is:
-            GPU (if within threshold) -> CPU -> DISK -> CPU(swap as last resort).
-        These orders apply to discrete GPUs. On any other device (integrated GPU, MPS, or
-        one that cannot be classified) a CPU copy may use the same RAM, so only an explicit
-        CPU request uses it. The other modes fall back:
-            GPU (if it fits) -> DISK -> GPU.
+        A requested mode is used if it fits; AUTO starts with GPU (if within threshold).
+        Otherwise, modes fall back:
+        - on discrete GPUs: GPU -> CPU -> DISK -> CPU (swap as last resort).
+        - on other devices, where CPU memory may be the same RAM: GPU -> DISK -> GPU
+          (as last resort). CPU is only used when requested.
 
         Note: CPU mode can use either pinned or non-pinned memory.
         - Pinned memory: faster for async GPU-CPU transfers, but locks physical memory
@@ -1134,18 +1122,7 @@ class InferenceManager:
         cpu_fits = output_mb <= safe_cpu_mb
         disk_fits = has_disk and output_mb <= safe_disk_mb
 
-        # Fallback when the device shares host memory: CPU memory may be the same RAM.
-        if disk_fits:
-            no_cpu_fallback = OffloadMode.DISK, OffloadReason(
-                "no_cpu_disk", f"gpu tight -> disk ({output_mb:.0f}MB <= {safe_disk_mb:.0f}MB safe disk free)"
-            )
-        else:
-            no_cpu_fallback = OffloadMode.GPU, OffloadReason(
-                "no_cpu_gpu", "no room on disk -> gpu (cpu may be the same memory)"
-            )
-
-        # User-requested mode with cascading fallback
-        # If the requested mode fails, downgrade one tier at a time: GPU -> CPU -> DISK -> CPU (swap as last resort)
+        # User-requested mode: if it does not fit, downgrade one tier at a time (see docstring).
         if self.offload_mode != OffloadMode.AUTO:
             requested = self.offload_mode
 
@@ -1154,15 +1131,18 @@ class InferenceManager:
                     return OffloadMode.GPU, OffloadReason(
                         "user_gpu_fits", f"{output_mb:.0f}MB <= {gpu_free_mb:.0f}MB gpu free"
                     )
-                elif self._shares_host_memory:
-                    return no_cpu_fallback
-                elif cpu_fits:
+                elif cpu_fits and not self._unified_host:
                     return OffloadMode.CPU, OffloadReason("user_gpu_fails", "gpu (requested) tight -> cpu")
                 elif disk_fits:
-                    return OffloadMode.DISK, OffloadReason("user_gpu_fails", "gpu (requested) tight, cpu tight -> disk")
-                else:
+                    skipped = "" if self._unified_host else ", cpu tight"
+                    return OffloadMode.DISK, OffloadReason("user_gpu_fails", f"gpu (requested) tight{skipped} -> disk")
+                elif not self._unified_host:
                     return OffloadMode.CPU, OffloadReason(
                         "user_gpu_fails", "gpu (requested) tight, cpu tight, disk tight -> cpu (swap)"
+                    )
+                else:
+                    return OffloadMode.GPU, OffloadReason(
+                        "user_gpu_fails", "gpu (requested) tight, but no other offload option available"
                     )
 
             if requested == OffloadMode.CPU:
@@ -1188,10 +1168,12 @@ class InferenceManager:
                     return OffloadMode.DISK, OffloadReason(
                         "user_disk_fits", f"{output_mb:.0f}MB <= {safe_disk_mb:.0f}MB safe disk free"
                     )
-                elif self._shares_host_memory:
-                    return no_cpu_fallback
-                else:
+                elif not self._unified_host:
                     return OffloadMode.CPU, OffloadReason("user_disk_fails", "disk (requested) tight -> cpu (swap)")
+                else:
+                    return OffloadMode.GPU, OffloadReason(
+                        "user_disk_fails", "disk (requested) tight -> falling back to gpu"
+                    )
 
         # AUTO mode
         output_pct = output_mb / max(gpu_free_mb, 1e-6) if has_gpu else 1.0
@@ -1202,19 +1184,20 @@ class InferenceManager:
                 "auto_gpu_fits",
                 f"{output_mb:.0f}MB <= {self.auto_offload_threshold * gpu_free_mb:.0f}MB safe gpu free",
             )
-        elif self._shares_host_memory:
-            return no_cpu_fallback
-        elif cpu_fits:
+        elif cpu_fits and not self._unified_host:
             return OffloadMode.CPU, OffloadReason(
                 "auto_cpu_fits", f"gpu tight -> cpu ({output_mb:.0f}MB <= {safe_cpu_mb:.0f}MB safe cpu free)"
             )
         elif disk_fits:
+            skipped = "" if self._unified_host else ", cpu tight"
             return OffloadMode.DISK, OffloadReason(
                 "auto_disk_fits",
-                f"gpu tight, cpu tight -> disk ({output_mb:.0f}MB <= {safe_disk_mb:.0f}MB safe disk free)",
+                f"gpu tight{skipped} -> disk ({output_mb:.0f}MB <= {safe_disk_mb:.0f}MB safe disk free)",
             )
-        else:
+        elif not self._unified_host:
             return OffloadMode.CPU, OffloadReason("auto_cpu_swap", "gpu tight, cpu tight, disk tight -> cpu (swap)")
+
+        return OffloadMode.GPU, OffloadReason("auto_gpu_fallback", "gpu tight, but no other offload option available")
 
     def _allocate_output_buffer(
         self,
@@ -1232,23 +1215,22 @@ class InferenceManager:
                 return out, info
             except RuntimeError as e:
                 info["alloc_error"] = str(e)
-                if not self._shares_host_memory:
+                if not self._unified_host:
                     mode = OffloadMode.CPU
                 elif self.disk_offload_dir is not None:
                     # CPU memory may be the same RAM.
                     mode = OffloadMode.DISK
                 else:
                     raise RuntimeError(
-                        f"Not enough memory for the {output_mb:.0f} MB {self.enc_name} output."
-                        + self._out_of_memory_hint()
-                        + " Alternatively, set `disk_offload_dir` to store outputs on disk."
+                        f"Not enough memory for the {output_mb:.0f} MB {self.enc_name} output. "
+                        "Set `disk_offload_dir` to store outputs on disk."
                     ) from e
 
         if mode == OffloadMode.CPU:
             try:
                 # Only use pinned memory for smaller allocations
                 # Elsewhere, a pinned output would take memory the device may allocate from.
-                use_pinned = output_mb <= self.max_pinned_memory_mb and not self._shares_host_memory
+                use_pinned = output_mb <= self.max_pinned_memory_mb and not self._unified_host
                 if self.verbose and not use_pinned:
                     print(
                         f"  Using regular (non-pinned) CPU memory for {output_mb:.0f}MB output (max_pinned={self.max_pinned_memory_mb:.0f}MB)"
@@ -1463,7 +1445,6 @@ class InferenceManager:
                 if total_bs <= self.min_batch_size:
                     raise RuntimeError(
                         f"Failed to execute even with minimum batch size {self.min_batch_size}. Error: {e}"
-                        + self._out_of_memory_hint()
                     )
                 # Retry in the batched loop below with half the batch size.
                 for cache_key in store_cache_keys:
@@ -1575,7 +1556,6 @@ class InferenceManager:
                 if batch_size <= self.min_batch_size:
                     raise RuntimeError(
                         f"Failed to execute even with minimum batch size {self.min_batch_size}. Error: {e}"
-                        + self._out_of_memory_hint()
                     )
 
                 if self.verbose:

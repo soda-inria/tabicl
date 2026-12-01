@@ -313,7 +313,7 @@ def test_allocator_cap_on_integrated_gpu(monkeypatch, previous, expected):
     fake_api.memory_reserved.return_value = 1024**3
     fake_api.get_device_properties.return_value.total_memory = 16 * 1024**3
     monkeypatch.setattr(mgr, "_get_device_backend_api", lambda: fake_api)
-    monkeypatch.setattr(mgr, "_shares_host_memory", True)
+    monkeypatch.setattr(mgr, "_unified_host", True)
     monkeypatch.setattr(mgr, "get_available_cpu_memory", lambda: 8 * 1024.0)
 
     with mgr._cap_allocator_to_host_memory():
@@ -338,20 +338,9 @@ def test_allocator_cap_warns_without_torch_support(monkeypatch):
     mgr = InferenceManager(enc_name="tf_col", out_dim=4)
     mgr.configure(device="cuda", use_amp=False, use_fa3=False)
     monkeypatch.setattr(mgr, "_get_device_backend_api", lambda: MagicMock(spec=[]))
-    monkeypatch.setattr(mgr, "_shares_host_memory", True)
+    monkeypatch.setattr(mgr, "_unified_host", True)
 
     with pytest.warns(RuntimeWarning, match="cannot limit"):
-        with mgr._cap_allocator_to_host_memory():
-            pass
-
-
-def test_allocator_cap_is_silent_on_other_backends():
-    """A backend other than CUDA/XPU that cannot be capped gets no advice to upgrade torch."""
-    mgr = InferenceManager(enc_name="tf_col", out_dim=4)
-    mgr.configure(device="hpu")
-
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
         with mgr._cap_allocator_to_host_memory():
             pass
 
@@ -378,7 +367,7 @@ def test_call_runs_forward_under_allocator_cap(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("shares_host_memory", "offload", "disk_free_mb", "expected"),
+    ("unified_host", "offload", "disk_free_mb", "expected"),
     [
         (False, "auto", 0.0, OffloadMode.CPU),
         (True, "auto", 0.0, OffloadMode.GPU),
@@ -388,7 +377,7 @@ def test_call_runs_forward_under_allocator_cap(monkeypatch):
         (True, "cpu", 0.0, OffloadMode.CPU),
     ],
 )
-def test_offload_mode_depends_on_device_memory(monkeypatch, tmp_path, shares_host_memory, offload, disk_free_mb, expected):
+def test_offload_mode_depends_on_device_memory(monkeypatch, tmp_path, unified_host, offload, disk_free_mb, expected):
     """Only a discrete GPU falls back to CPU memory; elsewhere it may be the same RAM and is only used on request.
 
     On a device that may share host RAM, a tight device or a full disk falls back to disk when
@@ -398,7 +387,7 @@ def test_offload_mode_depends_on_device_memory(monkeypatch, tmp_path, shares_hos
     """
     mgr = InferenceManager(enc_name="tf_col", out_dim=4)
     mgr.configure(device="xpu", offload=offload, disk_offload_dir=str(tmp_path))
-    monkeypatch.setattr(mgr, "_shares_host_memory", shares_host_memory)
+    monkeypatch.setattr(mgr, "_unified_host", unified_host)
 
     mode, _ = mgr._resolve_offload_mode(
         output_mb=600.0, gpu_free_mb=500.0, cpu_free_mb=8000.0, disk_free_mb=disk_free_mb
@@ -420,7 +409,7 @@ def test_cpu_output_not_pinned_on_unified_memory(monkeypatch, device):
     """A pinned output would take memory the device allocates from, on integrated GPUs and on MPS."""
     mgr = InferenceManager(enc_name="tf_col", out_dim=4)
     mgr.configure(device=device)
-    monkeypatch.setattr(mgr, "_shares_host_memory", True)
+    monkeypatch.setattr(mgr, "_unified_host", True)
 
     out, _ = mgr._allocate_output_buffer(OffloadMode.CPU, (2, 3), torch.float32)
     assert not out.is_pinned()
@@ -430,10 +419,10 @@ def test_output_too_large_on_integrated_gpu_suggests_disk_offload(monkeypatch):
     """Without disk offload, an output that does not fit on an integrated GPU raises with a hint."""
     mgr = InferenceManager(enc_name="tf_col", out_dim=4)
     mgr.configure(device="xpu")
-    monkeypatch.setattr(mgr, "_shares_host_memory", True)
+    monkeypatch.setattr(mgr, "_unified_host", True)
     monkeypatch.setattr(torch, "empty", MagicMock(side_effect=RuntimeError("simulated out of memory")))
 
-    with pytest.raises(RuntimeError, match="allocates from host RAM.*disk_offload_dir"):
+    with pytest.raises(RuntimeError, match="Not enough memory for the .* output.*disk_offload_dir"):
         mgr._allocate_output_buffer(OffloadMode.GPU, (2, 3), torch.float32)
 
 
@@ -441,7 +430,7 @@ def test_output_too_large_on_integrated_gpu_goes_to_disk(monkeypatch, tmp_path):
     """With disk offload, an output that does not fit on an integrated GPU goes to disk without trying CPU memory."""
     mgr = InferenceManager(enc_name="tf_col", out_dim=4)
     mgr.configure(device="xpu", disk_offload_dir=str(tmp_path))
-    monkeypatch.setattr(mgr, "_shares_host_memory", True)
+    monkeypatch.setattr(mgr, "_unified_host", True)
     empty = MagicMock(side_effect=RuntimeError("simulated out of memory"))
     monkeypatch.setattr(torch, "empty", empty)
 

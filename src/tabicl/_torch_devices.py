@@ -107,7 +107,7 @@ def resolve_torch_device(device: Optional[Union[str, torch.device]] = None) -> t
     return resolved
 
 
-def device_shares_host_memory(device: Union[str, torch.device]) -> bool:
+def device_uses_unified_host_memory(device: Union[str, torch.device]) -> bool:
     """Return whether device memory is, or may be, host RAM.
 
     True for MPS and integrated GPUs, false for CPU and discrete GPUs. Other backends
