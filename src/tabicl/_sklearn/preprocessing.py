@@ -1,10 +1,8 @@
 from __future__ import annotations
 
-import sys
 import random
 import itertools
 from collections import OrderedDict
-from copy import deepcopy
 from typing import List, Optional
 
 import numpy as np
@@ -24,35 +22,6 @@ from sklearn.preprocessing import (
 from sklearn.utils.validation import check_is_fitted
 
 from .sklearn_utils import validate_data
-
-
-class RecursionLimitManager:
-    """Context manager to temporarily set the recursion limit.
-
-    Parameters
-    ----------
-    limit : int
-        The recursion limit to set temporarily.
-
-    Examples
-    --------
-    >>> with RecursionLimitManager(4000):
-    ...     # Perform operations that require a higher recursion limit
-    ...     pass
-    """
-
-    def __init__(self, limit):
-        self.limit = limit
-        self.original_limit = None
-
-    def __enter__(self):
-        self.original_limit = sys.getrecursionlimit()
-        sys.setrecursionlimit(self.limit)
-        return self
-
-    def __exit__(self, type, value, traceback):
-        sys.setrecursionlimit(self.original_limit)
-        return False  # Return False to propagate exceptions
 
 
 class TransformToNumerical(TransformerMixin, BaseEstimator):
@@ -872,8 +841,7 @@ class Shuffler:
                 shuffle_patterns = [self.rng_.sample(indices, self.n_elements) for _ in range(n_estimators)]
         elif method == "latin":
             # Latin square permutations
-            with RecursionLimitManager(100000):  # Set a higher recursion limit to avoid recursion error
-                shuffle_patterns = self._latin_squares()
+            shuffle_patterns = self._latin_squares()
         else:
             raise ValueError(f"Unknown method: {method}. Use 'shift', 'random', 'latin', or 'none'.")
 
@@ -888,31 +856,27 @@ class Shuffler:
             List of permutations forming a Latin square.
         """
 
-        def _shuffle_transpose_shuffle(matrix):
-            square = deepcopy(matrix)
-            self.rng_.shuffle(square)
-            trans = list(zip(*square))
-            self.rng_.shuffle(trans)
-            return trans
+        n = self.n_elements
 
-        def _rls(symbols):
-            n = len(symbols)
-            if n == 1:
-                return [symbols]
-            else:
-                sym = self.rng_.choice(symbols)
-                symbols.remove(sym)
-                square = _rls(symbols)
-                square.append(square[0].copy())
-                for i in range(n):
-                    square[i].insert(i, sym)
-                return square
+        # Random first row; the other rows of the square are its cyclic shifts.
+        # Drawn one by one so that the permutations match earlier versions.
+        # For v3, this could be replaced by `self.rng_.shuffle(symbols)`.
+        symbols = list(range(n))
+        first_row = []
+        while len(symbols) > 1:
+            sym = self.rng_.choice(symbols)
+            symbols.remove(sym)
+            first_row.append(sym)
+        first_row = np.array(first_row + symbols)
 
-        symbols = list(range(self.n_elements))
-        square = _rls(symbols)
-        shuffles = _shuffle_transpose_shuffle(square)
+        # Shuffle the rows, then the columns, and return the columns.
+        row_order = list(range(n))
+        self.rng_.shuffle(row_order)
+        col_order = list(range(n))
+        self.rng_.shuffle(col_order)
+        shifts = (np.array(col_order)[:, None] - np.array(row_order)[None, :]) % n
 
-        return [list(shuffle) for shuffle in shuffles]
+        return first_row[shifts].tolist()
 
 
 class EnsembleGenerator(TransformerMixin, BaseEstimator):
