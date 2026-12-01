@@ -1218,7 +1218,6 @@ class InferenceManager:
                 if not self._unified_host:
                     mode = OffloadMode.CPU
                 elif self.disk_offload_dir is not None:
-                    # CPU memory may be the same RAM.
                     mode = OffloadMode.DISK
                 else:
                     raise RuntimeError(
@@ -1228,8 +1227,7 @@ class InferenceManager:
 
         if mode == OffloadMode.CPU:
             try:
-                # Only use pinned memory for smaller allocations
-                # Elsewhere, a pinned output would take memory the device may allocate from.
+                # Only use pinned memory for smaller allocations and only on discrete GPUs.
                 use_pinned = output_mb <= self.max_pinned_memory_mb and not self._unified_host
                 if self.verbose and not use_pinned:
                     print(
