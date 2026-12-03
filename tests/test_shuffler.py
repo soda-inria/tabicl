@@ -23,21 +23,33 @@ from tabicl._sklearn.preprocessing import Shuffler
         ),
     ],
 )
-def test_latin_shuffle_is_stable(random_state, n_elements, expected):
+def test_latin_shuffle_consistency(random_state, n_elements, expected):
     """The Latin-square permutations for a given seed must not change, since they
     determine the ensemble members and therefore the predictions.
 
-    Non-regression test for https://github.com/soda-inria/tabicl/pull/196.
+    Non-regression test to make sure https://github.com/soda-inria/tabicl/pull/196 does not change the order.
     """
-    shuffles = Shuffler(n_elements=n_elements, method="latin", random_state=random_state).shuffle(n_estimators=4)
+    shuffles = Shuffler(
+        n_elements=n_elements, method="latin", random_state=random_state
+    ).shuffle(n_estimators=4)
 
     assert shuffles == expected
 
 
-@pytest.mark.parametrize("method", ["none", "shift", "random", "latin"])
-def test_shuffles_are_distinct_permutations(method):
-    """Every method returns permutations of all elements, without repeating one."""
-    shuffles = Shuffler(n_elements=7, method=method, random_state=0).shuffle(n_estimators=4)
+@pytest.mark.parametrize(
+    "method, n_orders", [("none", 1), ("shift", 5), ("latin", 5), ("random", 4)]
+)
+def test_shuffles_are_distinct_permutations(method, n_orders):
+    """Every method returns permutations containing all elements, without repeating
+    one.
 
-    assert all(sorted(shuffle) == list(range(7)) for shuffle in shuffles)
+    Note: "none" returns [list(range(n_elements))], "shift" and "latin" return all
+    possible permutations and "random" returns `n_estimators` permutations.
+    """
+    shuffles = Shuffler(
+        n_elements=5, method=method, random_state=0
+    ).shuffle(n_estimators=4)
+
+    assert len(shuffles) == n_orders
+    assert all(sorted(shuffle) == list(range(5)) for shuffle in shuffles)
     assert len(set(map(tuple, shuffles))) == len(shuffles)
