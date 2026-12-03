@@ -31,6 +31,12 @@ Bug fixes
   Variance now scales by the squared target scale without adding the target mean.
   ([PR#189](https://github.com/soda-inria/tabicl/pull/189))
 
+Performance
+-----------
+
+- Speed up `fit` on tables with many features: the Latin-square feature shuffles are built without
+  recursion. The ensembles and predictions are unchanged. ([PR#196](https://github.com/soda-inria/tabicl/pull/196))
+
 Maintenance
 -----------
 
