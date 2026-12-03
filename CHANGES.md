@@ -9,15 +9,15 @@ Bug fixes
   memory, so outputs that do not fit go to disk when `disk_offload_dir` is set and stay on the
   device otherwise. CPU memory is still used there with an explicit `offload_mode="cpu"`. ([PR#193](https://github.com/soda-inria/tabicl/pull/193))
 
-- Fix numpy `bool` columns of a pandas DataFrame being silently dropped with pandas >= 3.1. They
-  are now ordinal-encoded like the other categorical columns, and columns that are dropped because
-  of their dtype now raise a warning listing their dtypes. ([PR#190](https://github.com/soda-inria/tabicl/pull/190))
-
 - Keep inference on integrated GPUs (Intel XPU, CUDA) and Apple Silicon MPS from exhausting
   system memory. Batch sizes are limited by the available host RAM scaled by the new inference
   config option `unified_memory_safety_factor` (default 0.5), and on integrated XPU/CUDA GPUs the
   torch allocator is capped the same way, so an oversized batch is retried smaller instead of
   crashing the machine. ([PR#179](https://github.com/soda-inria/tabicl/pull/179))
+
+- Fix numpy `bool` columns of a pandas DataFrame being silently dropped with pandas >= 3.1. They
+  are now ordinal-encoded like the other categorical columns, and columns that are dropped because
+  of their dtype now raise a warning listing their dtypes. ([PR#190](https://github.com/soda-inria/tabicl/pull/190))
 
 - Fix storing a `kv_cache="repr"` cache on an accelerator when the row representations are
   offloaded to CPU memory or disk (`ROW_CONFIG` offload settings, or the fallback when they do not
