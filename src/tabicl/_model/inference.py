@@ -1284,7 +1284,7 @@ class InferenceManager:
             # Each batch received a fresh empty KVCache and forward_fn fills
             # it in-place (e.g., forward_with_cache stores K/V projections
             # into the cache object it receives).  After the batch completes,
-            # we copy those per-batch entries into the pre-allocated cache.
+            # those per-batch entries are copied into the pre-allocated cache.
             for cache_key in store_cache_keys:
                 batch_cache = batch_dict[cache_key]
                 if batch_cache.is_populated():
@@ -1299,7 +1299,7 @@ class InferenceManager:
                 outputs[indices] = out
             elif async_copy is not None:
                 async_copy.submit_copy(out, outputs, indices)
-                # Check if we need to flush (async manager tracks bytes internally)
+                # Flush once the async manager's byte count crosses disk_flush_mb; it tracks those bytes itself.
                 if isinstance(outputs, DiskTensor) and self.disk_flush_mb > 0:
                     if async_copy.get_bytes_written() >= self.disk_flush_mb:
                         outputs.flush()
