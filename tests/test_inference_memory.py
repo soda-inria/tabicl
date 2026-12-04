@@ -1,21 +1,16 @@
-"""Available-CPU-memory detection must respect cgroup limits.
-
-``psutil.virtual_memory().available`` reports the host's free memory and is blind to
-cgroup limits, so inside a memory-limited container it overstates what the process may
-allocate. That figure feeds ``_resolve_offload_mode``, so overestimating it means
-``offload="auto"`` never escalates from CPU to disk -- and the resulting cgroup OOM kill
-arrives as SIGKILL, with no Python traceback and no CUDA error.
+"""Cgroup-aware CPU memory figures and CPU auto-batching.
 
 The process cgroup (from ``/proc/self/cgroup``) is often nested, not
-``/sys/fs/cgroup/memory.max``. Walk ancestors and take the tightest ``limit - usage``.
+``/sys/fs/cgroup/memory.max``, so walk ancestors and take the tightest ``limit - usage``.
 """
 
 from __future__ import annotations
 
 import pathlib
+from collections import OrderedDict
 
-import psutil
 import pytest
+import torch
 
 from tabicl._model._cgroup_memory import _cgroup_memory_headroom
 from tabicl._model.inference import InferenceManager
@@ -83,18 +78,6 @@ def test_detection_never_raises(monkeypatch):
 
     monkeypatch.setattr(pathlib.Path, "read_text", boom)
     assert _cgroup_memory_headroom() is None
-
-
-def test_available_memory_is_the_minimum_of_psutil_and_cgroup(monkeypatch):
-    from tabicl._model import inference
-
-    mgr = InferenceManager.__new__(InferenceManager)
-    monkeypatch.setattr(inference, "_cgroup_memory_headroom", lambda: 1024 ** 3)
-    assert InferenceManager.get_available_cpu_memory(mgr) == pytest.approx(1024.0)
-    monkeypatch.setattr(inference, "_cgroup_memory_headroom", lambda: None)
-    assert InferenceManager.get_available_cpu_memory(mgr) == pytest.approx(
-        psutil.virtual_memory().available / 1024 ** 2, rel=0.2
-    )
 
 
 def test_nested_cgroup_path_is_used(tmp_path):
@@ -281,3 +264,31 @@ def test_mountinfo_octal_escapes_in_mountpoint(tmp_path):
         )
         == HEADROOM
     )
+
+
+# ---------------------------------------------------------------------------
+# CPU auto-batching
+# ---------------------------------------------------------------------------
+
+
+def _cpu_inference_manager(**kwargs) -> InferenceManager:
+    mgr = InferenceManager(enc_name="tf_icl", out_dim=3)
+    mgr.configure(device="cpu", use_amp=False, use_fa3=False, use_async=False, **kwargs)
+    return mgr
+
+
+def test_memory_error_on_cpu_propagates():
+    """A CPU out-of-memory raises; the batch size is never reduced."""
+    mgr = _cpu_inference_manager()
+    batch_sizes = []
+
+    def forward(x):
+        batch_sizes.append(x.shape[0])
+        raise MemoryError("simulated CPU out of memory")
+
+    x = torch.randn(4, 8, 3)
+
+    with pytest.raises(MemoryError, match="simulated CPU out of memory"):
+        mgr(forward, OrderedDict(x=x))
+
+    assert batch_sizes == [4]

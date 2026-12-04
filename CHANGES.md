@@ -1,31 +1,41 @@
 2.2.1
 =====
 
+Behaviour changes
+-----------------
+
+- Auto-batching sizes batches from `memory_budget_mb` on every device class, with the
+  same fixed budget whether the device is idle or busy. `batch_size` is a best-effort
+  estimate: it may be inaccurate and does not guarantee that the allocation stays within
+  the budget. A sequence that exceeds the budget even as a single element emits a warning.
+
+- `offload` selects the storage tier for outputs: `None` (the default) keeps them on the
+  execution device, `"gpu"` in device memory, `"cpu"` in host memory and `"disk"` in a
+  file-backed memory mapping. String values are case-insensitive.
+
+  The `offload` values `"auto"`, `True` and `False` are removed and raise `ValueError`,
+  together with the configuration options `auto_offload_threshold`, `cpu_safety_factor`,
+  `disk_safety_factor` and `disk_min_free_mb`; a configuration that sets them raises.
+
+- `offload="disk"` also runs on a CPU execution device and returns a view over the
+  memory-mapped file. `disk_offload_dir` is required for the tier and is checked when the
+  manager is configured. `max_pinned_memory_mb` still chooses pinned versus regular host
+  memory within the CPU tier, and `disk_flush_mb`, `disk_cleanup`, `disk_file_prefix` and
+  `disk_dtype` keep their roles on the disk tier.
+
+- An out-of-memory allocation reaches the caller instead of being retried with a smaller
+  batch.
+
 Bug fixes
 ---------
-
-- Only fall back to CPU memory for offloading on discrete GPUs. On integrated GPUs, Apple Silicon
-  MPS and devices that cannot be classified, CPU memory is or may be the same RAM as device
-  memory, so outputs that do not fit go to disk when `disk_offload_dir` is set and stay on the
-  device otherwise. CPU memory is still used there with an explicit `offload_mode="cpu"`. ([PR#193](https://github.com/soda-inria/tabicl/pull/193))
-
-- Keep inference on integrated GPUs (Intel XPU, CUDA) and Apple Silicon MPS from exhausting
-  system memory. Batch sizes are limited by the available host RAM scaled by the new inference
-  config option `unified_memory_safety_factor` (default 0.5), and on integrated XPU/CUDA GPUs the
-  torch allocator is capped the same way, so an oversized batch is retried smaller instead of
-  crashing the machine. ([PR#179](https://github.com/soda-inria/tabicl/pull/179))
 
 - Fix numpy `bool` columns of a pandas DataFrame being silently dropped with pandas >= 3.1. They
   are now ordinal-encoded like the other categorical columns, and columns that are dropped because
   of their dtype now raise a warning listing their dtypes. ([PR#190](https://github.com/soda-inria/tabicl/pull/190))
 
 - Fix storing a `kv_cache="repr"` cache on an accelerator when the row representations are
-  offloaded to CPU memory or disk (`ROW_CONFIG` offload settings, or the fallback when they do not
-  fit on the device), which failed with a device mismatch error. ([PR#181](https://github.com/soda-inria/tabicl/pull/181))
-
-- Fix predictions changing when inference retries with smaller batches after running out of GPU
-  memory: the label embeddings were added in place to the in-context learning inputs, so batches
-  that had already run got them added a second time. ([PR#185](https://github.com/soda-inria/tabicl/pull/185))
+  offloaded to CPU memory or disk (`ROW_CONFIG` offload settings), which failed with a device
+  mismatch error. ([PR#181](https://github.com/soda-inria/tabicl/pull/181))
 
 - Fix `TabICLRegressor.predict(output_type="variance")` returning incorrectly scaled values.
   Variance now scales by the squared target scale without adding the target mean.

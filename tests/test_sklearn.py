@@ -62,6 +62,16 @@ def test_serialization(device):
     assert hasattr(clf, "model_kv_cache_")
 
 
+def test_offload_mode_defaults_to_none_and_rejects_auto():
+    """The estimators request no offloading by default; removed values raise."""
+    from tabicl._model.inference_config import MgrConfig
+
+    assert TabICLClassifier().offload_mode is None
+    assert TabICLRegressor().offload_mode is None
+    with pytest.raises(ValueError, match="offload must be one of None"):
+        MgrConfig(offload="auto")
+
+
 def test_all_nan_column():
     """An all-NaN feature column must not break fit or predict_proba (gh-147)."""
     X, y = make_classification(n_samples=50, n_features=5, random_state=42)

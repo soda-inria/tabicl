@@ -169,22 +169,22 @@ class TabICLClassifier(ClassifierMixin, TabICLBaseEstimator):
         - True / False: force on / off.
         - "auto": Enable FA3 from the size heuristic above on CUDA only; always off on other devices.
 
-    offload_mode : str or bool, default='auto'
-        Controls where column-wise embedding outputs are stored during inference.
+    offload_mode : Optional[str], default=None
+        Storage tier for column-wise embedding outputs during inference.
         Column-wise embedding produces a large tensor of shape
         (batch_size, n_rows, n_columns, embed_dim) which is the main memory bottleneck.
-        Available options:
-        - ``'auto'``: Automatically choose based on available memory (default).
-        - ``'gpu'`` or ``False``: Keep on GPU. Fastest but limited by VRAM.
-        - ``'cpu'`` or ``True``: Offload to CPU memory.
-        - ``'disk'``: Offload to memory-mapped files (requires ``disk_offload_dir``).
+        - ``None``: No offloading. The output stays on the execution device (default).
+        - ``'gpu'``: Keep the output in device memory.
+        - ``'cpu'``: Offload to CPU memory.
+        - ``'disk'``: Offload to a file-backed memory mapping (requires
+          ``disk_offload_dir``).
 
         It only affects column-wise embedding (COL_CONFIG). For finer-grained control
         over all components, use ``inference_config``.
 
     disk_offload_dir : Optional[str], default=None
-        Directory for memory-mapped files used when ``offload_mode='disk'`` or when
-        ``offload_mode='auto'`` falls back to disk offloading.
+        Directory for the memory-mapped files of the disk tier. Required when
+        ``offload_mode='disk'``.
         It only affects column-wise embedding (COL_CONFIG). For finer-grained control
         over all components, use ``inference_config``.
 
@@ -297,7 +297,7 @@ class TabICLClassifier(ClassifierMixin, TabICLBaseEstimator):
         device: Optional[str | torch.device] = None,
         use_amp: bool | str = "auto",
         use_fa3: bool | str = "auto",
-        offload_mode: str | bool = "auto",
+        offload_mode: Optional[str] = None,
         disk_offload_dir: Optional[str] = None,
         random_state: int | None = 42,
         n_jobs: Optional[int] = None,

@@ -4,7 +4,6 @@ import os
 import sys
 
 import torch
-import pytest
 
 # Make the tests/ directory importable so test modules can do `from conftest import ...`
 sys.path.insert(0, os.path.dirname(__file__))
@@ -32,3 +31,4 @@ def model_path(kind: str) -> dict:
     if _CKPT_DIR is None:
         return {}
     return {"model_path": os.path.join(_CKPT_DIR, _FILENAMES[kind])}
+
