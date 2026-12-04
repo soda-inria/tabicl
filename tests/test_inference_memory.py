@@ -2,16 +2,15 @@
 
 ``psutil.virtual_memory().available`` reports the host's free memory and is blind to
 cgroup limits, so inside a memory-limited container it overstates what the process may
-allocate. That figure feeds ``_resolve_offload_mode``, so overestimating it means
-``offload="auto"`` never escalates from CPU to disk -- and the resulting cgroup OOM kill
-arrives as SIGKILL, with no Python traceback and no CUDA error.
+allocate. The figure is exposed through ``InferenceManager.get_available_cpu_memory``
+as a diagnostic; the offload decision never reads it.
 
 The process cgroup (from ``/proc/self/cgroup``) is often nested, not
 ``/sys/fs/cgroup/memory.max``. Walk ancestors and take the tightest ``limit - usage``.
 
-The second half of this module covers CPU auto-batching's OOM retry and the split
-behavior: CPU now runs the same estimate/split/write-back/retry loop as accelerators
-(except offload is skipped), and both retry sites catch ``MemoryError``.
+The second half of this module covers CPU auto-batching: CPU runs the same
+estimate/split/write-back loop as accelerators, and an allocation failure on the
+CPU tier arrives as ``MemoryError`` and propagates.
 """
 
 from __future__ import annotations
@@ -292,10 +291,9 @@ def test_mountinfo_octal_escapes_in_mountpoint(tmp_path):
 # ---------------------------------------------------------------------------
 # CPU auto-batching
 #
-# CPU execution goes through the same batching loop as accelerators. Its "total
-# device memory" is ``min(physical RAM, static cgroup limit)``, its sizing path
-# must never read free memory, offload settings are ignored because outputs are
-# already host tensors, and a CPU out-of-memory is a ``MemoryError``.
+# CPU execution goes through the same batching loop as accelerators. Its batch
+# sizing comes from the static ``memory_budget`` and never reads free memory, and
+# a CPU out-of-memory is a ``MemoryError`` that reaches the caller.
 # ---------------------------------------------------------------------------
 
 
@@ -316,19 +314,18 @@ def _cpu_inference_manager(**kwargs) -> InferenceManager:
     return mgr
 
 
-def test_memory_error_on_the_first_cpu_batch_is_retried_halved():
-    """CPU out-of-memory is ``MemoryError``; the halving retry covers it."""
+def test_memory_error_on_cpu_propagates():
+    """A CPU out-of-memory raises; the batch size is never reduced."""
     mgr = _cpu_inference_manager()
     batch_sizes = []
 
     def forward(x):
         batch_sizes.append(x.shape[0])
-        if len(batch_sizes) == 1:
-            raise MemoryError("simulated CPU out of memory")
-        return x * 2
+        raise MemoryError("simulated CPU out of memory")
 
     x = torch.randn(4, 8, 3)
-    out = mgr(forward, OrderedDict(x=x))
 
-    assert batch_sizes == [4, 2, 2]
-    assert torch.equal(out, x * 2)
+    with pytest.raises(MemoryError, match="simulated CPU out of memory"):
+        mgr(forward, OrderedDict(x=x))
+
+    assert batch_sizes == [4]

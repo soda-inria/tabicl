@@ -6,6 +6,21 @@ from typing import Dict
 import torch
 
 
+_OFFLOAD_ERROR = (
+    "offload must be one of None, 'gpu', 'cpu' or 'disk' "
+    "(default None: no offloading); got {value!r}"
+)
+
+
+def _validate_offload(value):
+    """Accept ``None`` or a case-insensitive storage tier name."""
+    if value is None:
+        return True
+    if isinstance(value, str) and value.strip().lower() in ("gpu", "cpu", "disk"):
+        return True
+    raise ValueError(_OFFLOAD_ERROR.format(value=value))
+
+
 class MgrConfig:
     """Config class for ``InferenceManager``.
 
@@ -26,36 +41,28 @@ class MgrConfig:
 
     **Offloading:**
 
-    - ``offload``: Where to store output tensors during inference.
+    - ``offload``: Storage tier for output tensors during inference. The output is
+      written to the named tier, or the allocation raises.
 
-      - ``"gpu"`` or ``False``: Keep outputs on GPU. Fastest but limited by VRAM.
-      - ``"cpu"`` or ``True``: Offload to CPU memory. Uses pinned memory for faster
-        transfers if output size <= ``max_pinned_memory_mb``.
-      - ``"disk"``: Offload to memory-mapped files. Supports outputs larger than RAM.
-      - ``"auto"``: Automatically choose where to store the output (default).
-        Uses ``auto_offload_threshold`` to decide whether it stays on the device.
-
-    - ``auto_offload_threshold``: Absolute output size in MB that may stay on the
-      device. When ``offload="auto"``, an output of at most this many megabytes is
-      kept on the device and a larger one is offloaded to CPU or disk. The value is
-      independent of ``memory_budget``.
+      - ``None`` (default): No offloading. The output stays on the execution device.
+      - ``"gpu"``: Keep outputs in device memory.
+      - ``"cpu"``: Offload to CPU memory. Uses pinned memory for outputs up to
+        ``max_pinned_memory_mb``, regular memory above that.
+      - ``"disk"``: Offload to a file-backed memory mapping.
 
     **CPU offloading:**
 
-    - ``cpu_safety_factor``: Safety margin (0-1) for CPU memory estimation.
     - ``max_pinned_memory_mb``: Maximum output size (MB) to use pinned memory.
       Larger outputs use regular memory which can be swapped.
 
     **Disk offloading:**
 
-    - ``disk_offload_dir``: Directory for memory-mapped files. If None, disk
-      offloading is disabled and an error is raised when CPU memory is insufficient.
-    - ``disk_min_free_mb``: Minimum free disk space to maintain (MB).
+    - ``disk_offload_dir``: Directory for memory-mapped files. Required when
+      ``offload="disk"``.
     - ``disk_flush_mb``: Flush to disk after writing this many MB.
     - ``disk_cleanup``: Auto-cleanup files when tensors are garbage collected.
     - ``disk_file_prefix``: Prefix for memory-mapped file names.
     - ``disk_dtype``: Override dtype for disk storage (e.g. float16 to save space).
-    - ``disk_safety_factor``: Safety margin (0-1) for disk space estimation.
 
     **Async transfer:**
 
@@ -74,18 +81,14 @@ class MgrConfig:
         "memory_budget",
         # Offloading
         "offload",
-        "auto_offload_threshold",
         # CPU offloading
-        "cpu_safety_factor",
         "max_pinned_memory_mb",
         # Disk offloading
         "disk_offload_dir",
-        "disk_min_free_mb",
         "disk_flush_mb",
         "disk_cleanup",
         "disk_file_prefix",
         "disk_dtype",
-        "disk_safety_factor",
         # Async transfer
         "use_async",
         "async_depth",
@@ -106,23 +109,15 @@ class MgrConfig:
             "validator": lambda x: x > 0,
             "error_msg": "memory_budget must be a positive number",
         },
-        # Offloading
+        # Offloading. The request is a tier name or None, so it has no single
+        # Python type; ``_validate_offload`` does the checking and raises the
+        # user-facing error.
         "offload": {
-            "expected_type": (bool, str),
-            "validator": lambda x: isinstance(x, bool) or x in ("auto", "gpu", "cpu", "disk"),
-            "error_msg": "offload must be a boolean or one of 'auto', 'gpu', 'cpu', 'disk'",
-        },
-        "auto_offload_threshold": {
-            "expected_type": (int, float),
-            "validator": lambda x: x > 0,
-            "error_msg": "auto_offload_threshold must be a positive number of megabytes",
+            "expected_type": object,
+            "validator": _validate_offload,
+            "error_msg": _OFFLOAD_ERROR,
         },
         # CPU offloading
-        "cpu_safety_factor": {
-            "expected_type": float,
-            "validator": lambda x: 0.0 <= x <= 1.0,
-            "error_msg": "cpu_safety_factor must be a float between 0 and 1",
-        },
         "max_pinned_memory_mb": {
             "expected_type": (int, float),
             "validator": lambda x: x >= 0,
@@ -133,11 +128,6 @@ class MgrConfig:
             "expected_type": (type(None), str),
             "validator": None,
             "error_msg": "disk_offload_dir must be a string path or None",
-        },
-        "disk_min_free_mb": {
-            "expected_type": (int, float),
-            "validator": lambda x: x >= 0,
-            "error_msg": "disk_min_free_mb must be a non-negative number",
         },
         "disk_flush_mb": {
             "expected_type": (int, float),
@@ -150,11 +140,6 @@ class MgrConfig:
             "expected_type": (type(None), torch.dtype),
             "validator": None,
             "error_msg": "disk_dtype must be a torch.dtype or None",
-        },
-        "disk_safety_factor": {
-            "expected_type": float,
-            "validator": lambda x: 0.0 <= x <= 1.0,
-            "error_msg": "disk_safety_factor must be a float between 0 and 1",
         },
         # Async transfer
         "use_async": {"expected_type": bool, "validator": None, "error_msg": "use_async must be a boolean"},
@@ -250,15 +235,15 @@ class InferenceConfig:
     accelerators, integrated GPUs, MPS and CPU alike -- and it stays the same
     whether the device is idle or busy.
 
-    An over-estimate is handled by the out-of-memory retry, which halves the batch
-    size down to a single element. If even one element exceeds the budget, a
-    ``RuntimeWarning`` says so; the single element then runs and may still
-    succeed, since the sizing estimate leaves headroom.
+    An over-estimate surfaces as the allocation error it causes: the batch size is
+    what the budget produced, and the run does not shrink it. If even one element
+    exceeds the budget, a ``RuntimeWarning`` says so; the single element then runs
+    and may still succeed, since the sizing estimate leaves headroom.
 
-    ``offload="auto"`` keeps an output on the device while its size is at most
-    ``auto_offload_threshold`` megabytes, an absolute size independent of
-    ``memory_budget``; a larger output moves to CPU memory or disk. A CPU run writes
-    its output into a plain host buffer, and the offload resolver is not consulted.
+    ``offload`` names the storage tier for outputs: ``None`` keeps them on the
+    execution device, ``"cpu"`` in host memory and ``"disk"`` in a file-backed
+    mapping. The output is written there or the allocation raises; nothing about
+    available memory changes where it goes.
     """
 
     COL_CONFIG: MgrConfig = None
@@ -278,19 +263,15 @@ class InferenceConfig:
                 # Batching
                 memory_budget=1024.0,
                 # Offloading
-                offload="auto",
-                auto_offload_threshold=2048.0,
+                offload=None,
                 # CPU offloading
-                cpu_safety_factor=0.85,
                 max_pinned_memory_mb=32768.0,  # 32 GB
                 # Disk offloading
                 disk_offload_dir=None,
-                disk_min_free_mb=1024.0,  # 1 GB
                 disk_flush_mb=8192.0,  # 8 GB
                 disk_cleanup=True,
                 disk_file_prefix="",
                 disk_dtype=None,
-                disk_safety_factor=0.95,
                 # Async transfer
                 use_async=True,
                 async_depth=4,
@@ -310,19 +291,15 @@ class InferenceConfig:
                 # Batching
                 memory_budget=1024.0,
                 # Offloading
-                offload=False,
-                auto_offload_threshold=2048.0,
+                offload=None,
                 # CPU offloading
-                cpu_safety_factor=0.85,
                 max_pinned_memory_mb=32768.0,  # 32 GB
                 # Disk offloading
                 disk_offload_dir=None,
-                disk_min_free_mb=1024.0,  # 1 GB
                 disk_flush_mb=8192.0,  # 8 GB
                 disk_cleanup=True,
                 disk_file_prefix="",
                 disk_dtype=None,
-                disk_safety_factor=0.95,
                 # Async transfer
                 use_async=True,
                 async_depth=4,
@@ -342,19 +319,15 @@ class InferenceConfig:
                 # Batching
                 memory_budget=1024.0,
                 # Offloading
-                offload=False,
-                auto_offload_threshold=2048.0,
+                offload=None,
                 # CPU offloading
-                cpu_safety_factor=0.85,
                 max_pinned_memory_mb=32768.0,  # 32 GB
                 # Disk offloading
                 disk_offload_dir=None,
-                disk_min_free_mb=1024.0,  # 1 GB
                 disk_flush_mb=8192.0,  # 8 GB
                 disk_cleanup=True,
                 disk_file_prefix="",
                 disk_dtype=None,
-                disk_safety_factor=0.95,
                 # Async transfer
                 use_async=True,
                 async_depth=4,

@@ -267,7 +267,7 @@ class ICLearning(nn.Module):
             Ry_train = self.y_encoder(y_train.float())
         else:  # Regression
             Ry_train = self.y_encoder(y_train.unsqueeze(-1))
-        # Don't change R in-place, as the labels would be added again in case of an OOM retry.
+        # Don't change R in-place: the caller may reuse it after this call.
         R = R.clone()
         R[:, :train_size] += Ry_train
 
@@ -474,10 +474,16 @@ class ICLearning(nn.Module):
                 out = []
                 train_size = y_train.shape[1]
                 for ri, yi in zip(R, y_train):
-                    if mgr_config.offload:
-                        ri, yi = ri.cpu(), yi.cpu()
-                    else:
+                    # ``None`` and ``"gpu"`` keep the row representations on the
+                    # execution device; ``"cpu"`` and ``"disk"`` store them off it,
+                    # so the hierarchical head reads them from host memory.
+                    offload = getattr(mgr_config, "offload", None)
+                    if isinstance(offload, str):
+                        offload = offload.strip().lower()
+                    if offload in (None, "gpu"):
                         ri, yi = ri.to(mgr_config.device), yi.to(mgr_config.device)
+                    else:
+                        ri, yi = ri.cpu(), yi.cpu()
                     self._fit_hierarchical(ri[:train_size], yi)
                     probs = self._predict_hierarchical(ri[train_size:])
                     out.append(probs)
@@ -717,7 +723,7 @@ class ICLearning(nn.Module):
                 Ry_train = self.y_encoder(y_train.float())
             else:  # Regression
                 Ry_train = self.y_encoder(y_train.unsqueeze(-1))
-            # Don't change R in-place, as the labels would be added again in case of an OOM retry.
+            # Don't change R in-place: the caller may reuse it after this call.
             R = R.clone()
             R[:, :train_size] += Ry_train
 

@@ -1,8 +1,8 @@
 """Device-agnostic inference plumbing: placement, AMP, auto-batching, async copies.
 
 CUDA, XPU, and MPS share one inference path, and CPU goes through the same
-batching loop: the CPU-specific parts are the host-memory total
-(``min(physical RAM, cgroup limit)``) and offload settings being ignored.
+batching loop. Sizing reads the configured ``memory_budget`` on every device
+class, and a failed allocation propagates.
 
 CUDA and XPU expose async copy primitives, while MPS does not.
 
@@ -21,11 +21,11 @@ from tabicl._model.inference import (
     AsyncCopyManager,
     InferenceManager,
     MemoryEstimator,
-    OffloadConfig,
-    OffloadMode,
     devices_match,
 )
 from tabicl._model.inference_config import InferenceConfig, MgrConfig
+from tabicl._model.kv_cache import KVCache
+from tabicl._model.tabicl import TabICL
 
 
 @pytest.mark.parametrize(
@@ -254,30 +254,8 @@ def _cpu_batching_manager(monkeypatch) -> InferenceManager:
     return mgr
 
 
-def test_oom_retry_halves_the_batch_and_succeeds(monkeypatch):
-    """A batch that runs out of memory is retried at half its size."""
-    mgr = _cpu_batching_manager(monkeypatch)
-    tried = []
-
-    def _run_forward(forward_fn, inputs):
-        n = inputs["features"].shape[0]
-        tried.append(n)
-        if n > 1:
-            raise torch.OutOfMemoryError("simulated out of memory")
-        return torch.zeros(n, 3, 4)
-
-    monkeypatch.setattr(mgr, "_run_forward", _run_forward)
-    features = torch.randn(8, 3, 2)
-
-    out = mgr(lambda x: x, OrderedDict([("features", features)]))
-
-    assert tried[:3] == [4, 2, 1]
-    assert set(tried[2:]) == {1}
-    assert out.shape == (8, 3, 4)
-
-
-def test_oom_retry_raises_when_one_element_still_fails(monkeypatch):
-    """The retry stops at one element and raises, since nothing smaller can be tried."""
+def test_out_of_memory_propagates_without_a_retry(monkeypatch):
+    """A batch that runs out of memory raises; the batch size is not reduced."""
     mgr = _cpu_batching_manager(monkeypatch)
     tried = []
 
@@ -288,10 +266,30 @@ def test_oom_retry_raises_when_one_element_still_fails(monkeypatch):
     monkeypatch.setattr(mgr, "_run_forward", _run_forward)
     features = torch.randn(8, 3, 2)
 
-    with pytest.raises(RuntimeError, match="batch size of one element"):
+    with pytest.raises(torch.OutOfMemoryError, match="simulated out of memory"):
         mgr(lambda x: x, OrderedDict([("features", features)]))
 
-    assert tried == [4, 2, 1]
+    assert tried == [4]
+
+
+def test_icl_predictions_leave_their_input_unchanged():
+    """ICL must not add the labels into row representations in-place.
+
+    Callers reuse their inputs after a prediction, so the forward pass must leave
+    them unchanged.
+
+    Non-regression test for https://github.com/soda-inria/tabicl/pull/185.
+    """
+    icl = TabICL().eval().icl_predictor
+    torch.manual_seed(0)
+    R = torch.randn(2, 20, icl.decoder[0].in_features)
+    y_train = torch.randint(0, 2, (2, 15))
+    R_before = R.clone()
+
+    with torch.no_grad():
+        icl._icl_predictions(R, y_train)
+        icl._icl_predictions_with_cache(R, KVCache(), y_train=y_train, store_cache=True)
+    assert torch.equal(R, R_before)
 
 
 class _FakeNoAsyncBackend:
@@ -522,54 +520,13 @@ def test_memory_budget_defaults_to_1024_and_validates():
         MgrConfig(memory_budget=0)
 
 
-def test_auto_offload_threshold_defaults_to_an_absolute_size():
-    """The AUTO threshold is an absolute MB size on every configuration object."""
-    assert OffloadConfig().auto_offload_threshold == pytest.approx(2048.0)
+def test_offload_defaults_to_none_and_rejects_auto():
+    """Every stage defaults to no offloading; the removed ``auto`` value raises."""
     config = InferenceConfig()
     for stage_config in (config.COL_CONFIG, config.ROW_CONFIG, config.ICL_CONFIG):
-        assert stage_config.auto_offload_threshold == pytest.approx(2048.0)
+        assert stage_config.offload is None
     mgr = InferenceManager(enc_name="tf_col", out_dim=4)
     mgr.configure(device="cpu", use_amp=False, use_fa3=False, use_async=False)
-    assert mgr.auto_offload_threshold == pytest.approx(2048.0)
-
-
-def test_auto_offload_threshold_validates_as_megabytes():
-    """Any positive size in MB is accepted; zero and negative sizes are rejected."""
-    assert MgrConfig(auto_offload_threshold=512).auto_offload_threshold == 512
-    assert MgrConfig(auto_offload_threshold=2048.0).auto_offload_threshold == pytest.approx(2048.0)
-    with pytest.raises(ValueError, match="auto_offload_threshold must be a positive number of megabytes"):
-        MgrConfig(auto_offload_threshold=0)
-    with pytest.raises(ValueError, match="auto_offload_threshold must be a positive number of megabytes"):
-        MgrConfig(auto_offload_threshold=-1.0)
-
-
-@pytest.mark.parametrize(
-    "output_mb, expected_mode, expected_reason",
-    [
-        (1024.0, OffloadMode.GPU, "auto_gpu_fits"),
-        (1024.1, OffloadMode.CPU, "auto_cpu_fits"),
-    ],
-)
-def test_auto_offload_compares_the_output_size_to_the_mb_threshold(
-    output_mb, expected_mode, expected_reason
-):
-    """``offload="auto"`` retains an output up to the threshold, then offloads.
-
-    The batch budget is 256 MB and the threshold 1024 MB, so the output that is
-    retained sits above the budget.
-    """
-    mgr = InferenceManager(enc_name="tf_col", out_dim=4)
-    mgr.configure(
-        device="cpu",
-        use_amp=False,
-        use_fa3=False,
-        use_async=False,
-        offload="auto",
-        memory_budget=256.0,
-        auto_offload_threshold=1024.0,
-    )
-    mode, reason = mgr._resolve_offload_mode(
-        output_mb, gpu_free_mb=256.0, cpu_free_mb=65536.0, disk_free_mb=0.0
-    )
-    assert mode is expected_mode
-    assert reason.key == expected_reason
+    assert mgr.offload_mode is None
+    with pytest.raises(ValueError, match="offload must be one of None, 'gpu', 'cpu' or 'disk'"):
+        mgr.configure(offload="auto")
