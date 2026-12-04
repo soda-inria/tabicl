@@ -4,42 +4,27 @@
 Behaviour changes
 -----------------
 
-- Auto-batching on every device class (accelerators, integrated GPUs, MPS, and CPU) sizes
-  batches from a single static `memory_budget` configuration option, applied identically
-  on every device class. The budget is a fixed configured value, the same whether the
-  device is idle or busy. Sizing is purely static: no device synchronization, allocator
-  cache flush, free-memory read or total-memory query happens before a prediction. A
-  sequence that exceeds the budget even as a single element warns instead of silently
-  overshooting; if a batch the budget produced still does not fit, the allocation error
-  reaches the caller.
+- Auto-batching sizes batches from `memory_budget_mb` on every device class, with the
+  same fixed budget whether the device is idle or busy. `batch_size` is a best-effort
+  estimate: it may be inaccurate and does not guarantee that the allocation stays within
+  the budget. A sequence that exceeds the budget even as a single element emits a warning.
 
-- `offload` is an explicit request for a storage tier: `None` (the default) keeps outputs
-  on the execution device, `"gpu"` in device memory, `"cpu"` in host memory and `"disk"`
-  in a file-backed memory mapping. The requested tier is used exactly as given. Nothing
-  about available device, host or disk memory changes it, and an allocation that fails on
-  the requested tier raises instead of moving the output elsewhere. String values are
-  case-insensitive.
+- `offload` selects the storage tier for outputs: `None` (the default) keeps them on the
+  execution device, `"gpu"` in device memory, `"cpu"` in host memory and `"disk"` in a
+  file-backed memory mapping. String values are case-insensitive.
 
   The `offload` values `"auto"`, `True` and `False` are removed and raise `ValueError`,
   together with the configuration options `auto_offload_threshold`, `cpu_safety_factor`,
-  `disk_safety_factor` and `disk_min_free_mb`. A configuration that sets them raises.
+  `disk_safety_factor` and `disk_min_free_mb`; a configuration that sets them raises.
 
-- `offload="disk"` also runs on a CPU execution device. The caller receives the tensor
-  view over the memory-mapped file: its pages are pageable, where pinned memory is not.
-  `disk_offload_dir` is required for this tier and is checked when the manager is
-  configured, so a disk request without a directory fails before inference starts.
-  `max_pinned_memory_mb` still chooses pinned versus regular host memory within the CPU
-  tier, and `disk_flush_mb`, `disk_cleanup`, `disk_file_prefix` and `disk_dtype` keep
-  their roles on the disk tier.
+- `offload="disk"` also runs on a CPU execution device and returns a view over the
+  memory-mapped file. `disk_offload_dir` is required for the tier and is checked when the
+  manager is configured. `max_pinned_memory_mb` still chooses pinned versus regular host
+  memory within the CPU tier, and `disk_flush_mb`, `disk_cleanup`, `disk_file_prefix` and
+  `disk_dtype` keep their roles on the disk tier.
 
-- Auto-batching on CPU and on accelerators runs the same loop. A CPU allocation failure
-  arrives as `MemoryError` and an accelerator failure as `torch.OutOfMemoryError`; both
-  reach the caller. On a unified-memory host an allocation large enough to exhaust memory
-  can succeed and then make the kernel OOM-kill the process (SIGKILL), which no handler
-  can catch, so the static budget is what keeps a run under the device's limit. To bound
-  the process itself, cap it through the backend's own fraction API —
-  `torch.cuda.memory.set_per_process_memory_fraction`, read back with
-  `torch.cuda.memory.get_per_process_memory_fraction` — or the `torch.xpu` equivalents.
+- An out-of-memory allocation reaches the caller instead of being retried with a smaller
+  batch.
 
 Bug fixes
 ---------
@@ -51,10 +36,6 @@ Bug fixes
 - Fix storing a `kv_cache="repr"` cache on an accelerator when the row representations are
   offloaded to CPU memory or disk (`ROW_CONFIG` offload settings), which failed with a device
   mismatch error. ([PR#181](https://github.com/soda-inria/tabicl/pull/181))
-
-- Fix predictions changing when inference ran the inputs in several batches: the label embeddings
-  were added in place to the in-context learning inputs, so a reused input could get them added
-  twice. ([PR#185](https://github.com/soda-inria/tabicl/pull/185))
 
 - Fix `TabICLRegressor.predict(output_type="variance")` returning incorrectly scaled values.
   Variance now scales by the squared target scale without adding the target mean.

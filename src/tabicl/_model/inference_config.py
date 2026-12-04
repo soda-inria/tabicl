@@ -35,14 +35,11 @@ class MgrConfig:
 
     **Batching:**
 
-    - ``memory_budget``: Memory budget for auto-batching in MB.
-      This static budget applies to every device class (accelerators, integrated
-      GPUs, MPS, and CPU) and is never scaled by device properties.
+    - ``memory_budget_mb``: Memory budget for auto-batching in MB.
 
     **Offloading:**
 
-    - ``offload``: Storage tier for output tensors during inference. The output is
-      written to the named tier, or the allocation raises.
+    - ``offload``: Storage tier for output tensors during inference.
 
       - ``None`` (default): No offloading. The output stays on the execution device.
       - ``"gpu"``: Keep outputs in device memory.
@@ -78,7 +75,7 @@ class MgrConfig:
         "use_fa3",
         "verbose",
         # Batching
-        "memory_budget",
+        "memory_budget_mb",
         # Offloading
         "offload",
         # CPU offloading
@@ -104,14 +101,12 @@ class MgrConfig:
         "use_fa3": {"expected_type": bool, "validator": None, "error_msg": "use_fa3 must be a boolean"},
         "verbose": {"expected_type": bool, "validator": None, "error_msg": "verbose must be a boolean"},
         # Batching
-        "memory_budget": {
+        "memory_budget_mb": {
             "expected_type": (int, float),
             "validator": lambda x: x > 0,
-            "error_msg": "memory_budget must be a positive number",
+            "error_msg": "memory_budget_mb must be a positive number",
         },
-        # Offloading. The request is a tier name or None, so it has no single
-        # Python type; ``_validate_offload`` does the checking and raises the
-        # user-facing error.
+        # A tier name or None has no single Python type, so ``_validate_offload`` checks it.
         "offload": {
             "expected_type": object,
             "validator": _validate_offload,
@@ -229,21 +224,9 @@ class InferenceConfig:
     embedding), ``ROW_CONFIG`` (row interaction) and ``ICL_CONFIG`` (in-context
     learning). Each is a :class:`MgrConfig` accepting the keys described there.
 
-    Auto-batching on every device class sizes batches from a **static memory
-    budget**: the configured ``memory_budget`` value is the target footprint of
-    every batch. The same value applies to every device class -- discrete
-    accelerators, integrated GPUs, MPS and CPU alike -- and it stays the same
-    whether the device is idle or busy.
-
-    An over-estimate surfaces as the allocation error it causes: the batch size is
-    what the budget produced, and the run does not shrink it. If even one element
-    exceeds the budget, a ``RuntimeWarning`` says so; the single element then runs
-    and may still succeed, since the sizing estimate leaves headroom.
-
     ``offload`` names the storage tier for outputs: ``None`` keeps them on the
     execution device, ``"cpu"`` in host memory and ``"disk"`` in a file-backed
-    mapping. The output is written there or the allocation raises; nothing about
-    available memory changes where it goes.
+    mapping.
     """
 
     COL_CONFIG: MgrConfig = None
@@ -261,7 +244,7 @@ class InferenceConfig:
                 use_fa3=True,
                 verbose=False,
                 # Batching
-                memory_budget=1024.0,
+                memory_budget_mb=1024.0,
                 # Offloading
                 offload=None,
                 # CPU offloading
@@ -289,7 +272,7 @@ class InferenceConfig:
                 use_fa3=True,
                 verbose=False,
                 # Batching
-                memory_budget=1024.0,
+                memory_budget_mb=1024.0,
                 # Offloading
                 offload=None,
                 # CPU offloading
@@ -317,7 +300,7 @@ class InferenceConfig:
                 use_fa3=True,
                 verbose=False,
                 # Batching
-                memory_budget=1024.0,
+                memory_budget_mb=1024.0,
                 # Offloading
                 offload=None,
                 # CPU offloading

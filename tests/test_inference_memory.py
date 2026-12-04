@@ -1,16 +1,7 @@
-"""Available-CPU-memory detection must respect cgroup limits.
-
-``psutil.virtual_memory().available`` reports the host's free memory and is blind to
-cgroup limits, so inside a memory-limited container it overstates what the process may
-allocate. The figure is exposed through ``InferenceManager.get_available_cpu_memory``
-as a diagnostic; the offload decision never reads it.
+"""Cgroup-aware CPU memory figures and CPU auto-batching.
 
 The process cgroup (from ``/proc/self/cgroup``) is often nested, not
-``/sys/fs/cgroup/memory.max``. Walk ancestors and take the tightest ``limit - usage``.
-
-The second half of this module covers CPU auto-batching: CPU runs the same
-estimate/split/write-back loop as accelerators, and an allocation failure on the
-CPU tier arrives as ``MemoryError`` and propagates.
+``/sys/fs/cgroup/memory.max``, so walk ancestors and take the tightest ``limit - usage``.
 """
 
 from __future__ import annotations
@@ -18,7 +9,6 @@ from __future__ import annotations
 import pathlib
 from collections import OrderedDict
 
-import psutil
 import pytest
 import torch
 
@@ -88,18 +78,6 @@ def test_detection_never_raises(monkeypatch):
 
     monkeypatch.setattr(pathlib.Path, "read_text", boom)
     assert _cgroup_memory_headroom() is None
-
-
-def test_available_memory_is_the_minimum_of_psutil_and_cgroup(monkeypatch):
-    from tabicl._model import inference
-
-    mgr = InferenceManager.__new__(InferenceManager)
-    monkeypatch.setattr(inference, "_cgroup_memory_headroom", lambda: 1024 ** 3)
-    assert InferenceManager.get_available_cpu_memory(mgr) == pytest.approx(1024.0)
-    monkeypatch.setattr(inference, "_cgroup_memory_headroom", lambda: None)
-    assert InferenceManager.get_available_cpu_memory(mgr) == pytest.approx(
-        psutil.virtual_memory().available / 1024 ** 2, rel=0.2
-    )
 
 
 def test_nested_cgroup_path_is_used(tmp_path):
@@ -290,22 +268,7 @@ def test_mountinfo_octal_escapes_in_mountpoint(tmp_path):
 
 # ---------------------------------------------------------------------------
 # CPU auto-batching
-#
-# CPU execution goes through the same batching loop as accelerators. Its batch
-# sizing comes from the static ``memory_budget`` and never reads free memory, and
-# a CPU out-of-memory is a ``MemoryError`` that reaches the caller.
 # ---------------------------------------------------------------------------
-
-
-class _TotalOnlyVirtualMemory:
-    """``psutil.virtual_memory()`` stand-in that refuses to report free memory."""
-
-    def __init__(self, total: int):
-        self.total = total
-
-    @property
-    def available(self):  # pragma: no cover - only reached on a regression
-        raise AssertionError("the CPU batch-sizing path must not read free memory")
 
 
 def _cpu_inference_manager(**kwargs) -> InferenceManager:

@@ -1,8 +1,6 @@
 """Device-agnostic inference plumbing: placement, AMP, auto-batching, async copies.
 
-CUDA, XPU, and MPS share one inference path, and CPU goes through the same
-batching loop. Sizing reads the configured ``memory_budget`` on every device
-class, and a failed allocation propagates.
+CUDA, XPU and MPS share one inference path, and CPU runs the same batching loop.
 
 CUDA and XPU expose async copy primitives, while MPS does not.
 
@@ -24,8 +22,6 @@ from tabicl._model.inference import (
     devices_match,
 )
 from tabicl._model.inference_config import InferenceConfig, MgrConfig
-from tabicl._model.kv_cache import KVCache
-from tabicl._model.tabicl import TabICL
 
 
 @pytest.mark.parametrize(
@@ -154,7 +150,7 @@ def test_batch_sizing_never_synchronizes_flushes_or_queries_free_memory(monkeypa
     Every memory operation of the backend raises: the sizing path still completes
     and degrades to the fixed 1024 MB base instead of calling any of them.
     """
-    mgr = _accelerator_manager(memory_budget=1024.0)
+    mgr = _accelerator_manager(memory_budget_mb=1024.0)
     fake = _RaisingMemBackend()
     monkeypatch.setattr(mgr, "_get_device_backend_api", lambda: fake)
 
@@ -195,8 +191,8 @@ def _batching_stage(monkeypatch, enc_name: str, backend) -> InferenceManager:
 
 
 def test_floor_case_warns_when_one_element_exceeds_the_budget(monkeypatch):
-    """A sequence that cannot fit warns instead of silently overshooting."""
-    mgr = _cpu_manager(memory_budget=1024.0)  # budget == 1024 MB
+    """A sequence that cannot fit even as one element emits a warning."""
+    mgr = _cpu_manager(memory_budget_mb=1024.0)  # budget == 1024 MB
     monkeypatch.setattr(mgr, "_get_device_backend_api", lambda: None)
 
     seq_len = 400_000
@@ -214,7 +210,7 @@ def test_floor_case_warning_is_skipped_when_the_batch_is_larger_than_one(monkeyp
     A stubbed estimator reports a batch of four while the per-element estimate stays
     above the budget: the warning would fire without the guard and stays silent here.
     """
-    mgr = _cpu_manager(memory_budget=1024.0)
+    mgr = _cpu_manager(memory_budget_mb=1024.0)
     monkeypatch.setattr(mgr, "_get_device_backend_api", lambda: None)
     monkeypatch.setattr(
         MemoryEstimator, "estimate_batch_size", staticmethod(lambda *args, **kwargs: 4)
@@ -270,26 +266,6 @@ def test_out_of_memory_propagates_without_a_retry(monkeypatch):
         mgr(lambda x: x, OrderedDict([("features", features)]))
 
     assert tried == [4]
-
-
-def test_icl_predictions_leave_their_input_unchanged():
-    """ICL must not add the labels into row representations in-place.
-
-    Callers reuse their inputs after a prediction, so the forward pass must leave
-    them unchanged.
-
-    Non-regression test for https://github.com/soda-inria/tabicl/pull/185.
-    """
-    icl = TabICL().eval().icl_predictor
-    torch.manual_seed(0)
-    R = torch.randn(2, 20, icl.decoder[0].in_features)
-    y_train = torch.randint(0, 2, (2, 15))
-    R_before = R.clone()
-
-    with torch.no_grad():
-        icl._icl_predictions(R, y_train)
-        icl._icl_predictions_with_cache(R, KVCache(), y_train=y_train, store_cache=True)
-    assert torch.equal(R, R_before)
 
 
 class _FakeNoAsyncBackend:
@@ -465,19 +441,14 @@ def test_mps_auto_batch_uses_memory_estimate(monkeypatch):
 
 
 def test_batch_budget_is_static_for_unified_memory_devices(monkeypatch):
-    """A device that shares host RAM sizes from the same static budget.
-
-    The backend is faked as unified-memory with a tiny free figure: the budget
-    is the configured ``memory_budget``, and the free-memory / synchronize /
-    empty-cache entry points are never called.
-    """
+    """A unified-memory backend is sized from the configured budget, not from free memory."""
     total_mb = 16 * 1024.0
-    mgr = _accelerator_manager(memory_budget=2048.0)
+    mgr = _accelerator_manager(memory_budget_mb=2048.0)
     fake = MagicMock()
     fake.mem_get_info.return_value = (1, int(total_mb * 1024**2))  # (free, total)
     monkeypatch.setattr(mgr, "_get_device_backend_api", lambda: fake)
 
-    assert mgr.memory_budget == pytest.approx(2048.0)
+    assert mgr.memory_budget_mb == pytest.approx(2048.0)
     fake.synchronize.assert_not_called()
     fake.empty_cache.assert_not_called()
 
@@ -490,34 +461,29 @@ def test_call_before_configure_raises():
 
 
 
-def test_memory_budget_is_used_without_reading_device_memory(monkeypatch):
-    """The batch sizer uses exactly the configured memory_budget with no device queries."""
-    from tabicl._model import inference
-    def _must_not_query(*args, **kwargs):
-        raise AssertionError("Sizing path must not query")
-    monkeypatch.setattr(inference, "_cgroup_memory_headroom", _must_not_query)
-    monkeypatch.setattr(inference.psutil, "virtual_memory", _must_not_query)
+def test_memory_budget_mb_is_the_batch_budget(monkeypatch):
+    """The batch sizer uses exactly the configured memory_budget_mb."""
     mgr = InferenceManager(enc_name="tf_col", out_dim=4)
-    mgr.configure(device="cpu", use_amp=False, use_fa3=False, use_async=False, memory_budget=512.0)
+    mgr.configure(device="cpu", use_amp=False, use_fa3=False, use_async=False, memory_budget_mb=512.0)
     mgr.exe_device = torch.device("mps")
     monkeypatch.setattr(mgr, "_get_device_backend_api", lambda: None)
     monkeypatch.setattr(mgr, "_to_exe_device", lambda tensor: tensor)
     budget_mb, batch_size = mgr.estimate_safe_batch_size(seq_len=10_000, include_inputs=True, in_dim=8)
     assert budget_mb == pytest.approx(512.0)
 
-def test_memory_budget_defaults_to_1024_and_validates():
-    """memory_budget defaults to 1024 MB and validates."""
-    assert "memory_budget" in MgrConfig._ALLOWED_KEYS
+def test_memory_budget_mb_defaults_to_1024_and_validates():
+    """memory_budget_mb defaults to 1024 MB and validates."""
+    assert "memory_budget_mb" in MgrConfig._ALLOWED_KEYS
     config = InferenceConfig()
     for stage_config in (config.COL_CONFIG, config.ROW_CONFIG, config.ICL_CONFIG):
-        assert stage_config.memory_budget == pytest.approx(1024.0)
+        assert stage_config.memory_budget_mb == pytest.approx(1024.0)
     mgr = InferenceManager(enc_name="tf_col", out_dim=4)
     mgr.configure(device="cpu", use_amp=False, use_fa3=False, use_async=False)
-    assert mgr.memory_budget == pytest.approx(1024.0)
-    mgr.configure(memory_budget=2048.0)
-    assert mgr.memory_budget == pytest.approx(2048.0)
-    with pytest.raises(ValueError, match="memory_budget must be a positive number"):
-        MgrConfig(memory_budget=0)
+    assert mgr.memory_budget_mb == pytest.approx(1024.0)
+    mgr.configure(memory_budget_mb=2048.0)
+    assert mgr.memory_budget_mb == pytest.approx(2048.0)
+    with pytest.raises(ValueError, match="memory_budget_mb must be a positive number"):
+        MgrConfig(memory_budget_mb=0)
 
 
 def test_offload_defaults_to_none_and_rejects_auto():

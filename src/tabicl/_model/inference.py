@@ -4,14 +4,13 @@ import os
 import uuid
 import math
 import shutil
-import psutil
 import warnings
 import weakref
 import itertools
 from enum import Enum, auto
 from dataclasses import dataclass
 from collections import OrderedDict
-from typing import List, Tuple, Dict, Callable, Iterator, Optional, Any, Union
+from typing import List, Tuple, Dict, Callable, Iterator, Literal, Optional, Any, Union
 
 import numpy as np
 from tqdm.auto import tqdm
@@ -21,7 +20,6 @@ from torch import Tensor
 
 from .kv_cache import KVCache
 from .attention import flash_attn3_toggle
-from ._cgroup_memory import _cgroup_memory_headroom
 from .._torch_devices import resolve_torch_device
 
 
@@ -581,42 +579,6 @@ class AsyncCopyManager:
 class InferenceManager:
     """Manages memory-efficient model inference by automatically batching inputs.
 
-    Key Features
-    ------------
-    1. Automatic Batch Size Estimation: Estimates safe batch sizes against a
-       static memory budget -- the configured ``memory_budget``, used directly on
-       every device class -- using pre-computed memory coefficients from profiling.
-
-    2. Multi-dimensional Batching: Splits large inputs into smaller batches
-       across multiple batch dimensions, processing them sequentially.
-
-    3. Explicit Output Placement: Outputs are stored in the tier named by the
-       ``offload`` request:
-       - ``None``: keep the output on the execution device
-       - ``"gpu"``: keep the output in device memory
-       - ``"cpu"``: offload to CPU memory, pinned when it fits
-       - ``"disk"``: offload to a file-backed memory mapping
-
-    4. Async Data Transfer: Uses backend stream/event primitives for
-       overlapping computation with device-to-CPU data movement when available.
-
-    5. Result Merging: Combines outputs from multiple batches into a single
-       contiguous tensor.
-
-    Offloading Modes
-    ----------------
-    ``offload`` is a request, not a policy: the manager stores the output in the
-    requested tier and raises if that allocation fails. No tier is chosen from
-    available memory, and no failure is moved to another tier.
-
-    - ``None`` (default): no offloading. The output stays on the execution device.
-    - ``"gpu"``: keep the output in device memory. Fastest option when it fits.
-    - ``"cpu"``: offload to CPU memory. Uses pinned memory for outputs up to
-      ``max_pinned_memory_mb``, and regular (swappable) memory above that.
-    - ``"disk"``: offload to a file-backed ``numpy`` memory mapping. Its pages are
-      pageable, so the kernel can evict them to the file; the output can exceed
-      both device and host memory.
-
     Parameters
     ----------
     enc_name : str
@@ -633,20 +595,6 @@ class InferenceManager:
     out_no_seq : bool, default=False
         Whether to remove the sequence dimension from output tensor. If True,
         output shape will be ``(..., out_dim)`` instead of ``(..., seq_len, out_dim)``.
-
-    Notes
-    -----
-    Batch sizes come from the configured ``memory_budget`` on every device class.
-    When the estimate is too optimistic, the failing allocation raises: the error
-    propagates to the caller unchanged, with the same mode and batch size.
-
-    On a unified-memory host an allocation can succeed against over-committed
-    memory, and the kernel kills the process with SIGKILL once the pages are
-    touched; no Python handler can catch that. A process on such a device bounds
-    its own footprint through the backend's fraction API, used independently of
-    this manager: ``torch.cuda.memory.set_per_process_memory_fraction`` sets the
-    cap and ``torch.cuda.memory.get_per_process_memory_fraction`` reads it back.
-    ``torch.xpu.memory`` exposes equivalents.
     """
 
     def __init__(self, enc_name: str, out_dim: int, out_no_seq: bool = False):
@@ -661,8 +609,8 @@ class InferenceManager:
 
     def configure(
         self,
-        memory_budget: float = 1024.0,
-        offload: Optional[Union[str, OffloadMode]] = None,
+        memory_budget_mb: float = 1024.0,
+        offload: Optional[Union[Literal["gpu", "cpu", "disk"], OffloadMode]] = None,
         device: Optional[Union[str, torch.device]] = None,
         use_amp: bool = True,
         use_fa3: bool = True,
@@ -683,15 +631,11 @@ class InferenceManager:
 
         Parameters
         ----------
-        memory_budget : float, default=1024.0
-            Memory budget for auto-batching in MB. This static value is the target
-            batch footprint on every device class (accelerators, integrated GPUs,
-            MPS, and CPU). Larger values permit larger batches.
+        memory_budget_mb : float, default=1024.0
+            Memory budget for auto-batching in MB.
 
-        offload : Optional[Union[str, OffloadMode]], default=None
-            Where to store output tensors during inference. The value names the
-            storage tier exactly; the output is written there or the allocation
-            raises.
+        offload : Optional[Union[Literal["gpu", "cpu", "disk"], OffloadMode]], default=None
+            Storage tier for output tensors during inference:
 
             - ``None``: No offloading. The output stays on the execution device.
             - ``"gpu"``: Keep the output in device memory.
@@ -699,9 +643,6 @@ class InferenceManager:
               to ``max_pinned_memory_mb``, regular (swappable) memory above that.
             - ``"disk"``: Offload to a file-backed memory mapping. Requires
               ``disk_offload_dir``.
-
-            String values are case-insensitive and surrounding whitespace is
-            ignored. Any other value raises ``ValueError``.
 
         device : Optional[str or torch.device], default=None
             Device to use for computation. If None, defaults to CUDA if available,
@@ -722,8 +663,7 @@ class InferenceManager:
 
         disk_offload_dir : Optional[str], default=None
             Directory for the memory-mapped files of the disk tier. Required when
-            ``offload="disk"``, and checked when the manager is configured: a
-            missing directory raises ``ValueError`` before inference starts.
+            ``offload="disk"``.
 
         disk_flush_mb : float, default=8192.0
             Flush memory-mapped files to disk after writing this many MB.
@@ -756,7 +696,7 @@ class InferenceManager:
             Maximum number of pending async copies before blocking. Higher values
             can improve throughput but increase memory usage for pinned buffers.
         """
-        self.memory_budget = float(memory_budget)
+        self.memory_budget_mb = float(memory_budget_mb)
         self.use_amp = bool(use_amp)
         self.use_fa3 = bool(use_fa3)
         self.verbose = bool(verbose)
@@ -774,11 +714,8 @@ class InferenceManager:
         self.use_async = bool(use_async)
         self.async_depth = max(1, int(async_depth))
 
-        # Normalize offload mode
         self.offload_mode = self._normalize_offload(offload)
 
-        # A disk request without a directory cannot run at all: reject it at
-        # configuration time instead of failing on the first allocation.
         if self.offload_mode == OffloadMode.DISK and self.disk_offload_dir is None:
             raise ValueError("offload='disk' requires disk_offload_dir to be set")
 
@@ -791,21 +728,9 @@ class InferenceManager:
         self._is_configured = True
 
     def _normalize_offload(self, offload: Any) -> Optional[OffloadMode]:
-        """Normalize an offload request to ``None`` or an ``OffloadMode``.
-
-        The request names the storage tier: ``None`` for no offloading, or one of
-        ``"gpu"``, ``"cpu"`` and ``"disk"``. Strings are matched case-insensitively
-        with surrounding whitespace ignored. Every other value raises
-        ``ValueError``.
-        """
+        """Normalize an offload request to ``None`` or an ``OffloadMode``."""
         if offload is None:
             return None
-
-        if isinstance(offload, bool):
-            raise ValueError(
-                f"offload must be one of None, 'gpu', 'cpu' or 'disk' "
-                f"(default None: no offloading); got {offload!r}"
-            )
 
         if isinstance(offload, OffloadMode):
             return offload
@@ -824,39 +749,6 @@ class InferenceManager:
             f"offload must be one of None, 'gpu', 'cpu' or 'disk' "
             f"(default None: no offloading); got {offload!r}"
         )
-
-    def get_available_cpu_memory(self) -> float:
-        """Get available CPU memory in MB, respecting any cgroup limit.
-
-        Returns
-        -------
-        float
-            Available CPU memory in megabytes. This is the amount of memory
-            that can be allocated without causing swap -- or, inside a
-            memory-limited container, without being killed.
-
-        Notes
-        -----
-        ``psutil.virtual_memory().available`` reports the **host's** free memory and is
-        blind to cgroup limits, so inside a memory-limited container (Docker, Kubernetes,
-        most GPU clouds) it can substantially overstate what this process may actually
-        allocate. Measured on one such container: psutil reported **450.8 GB available**
-        against a real headroom of **102.4 GB**, an overestimate of 4.4x.
-
-        This is a diagnostic reading for callers that want to size their own work.
-        The offload decision does not consult it: a requested tier is used as
-        given, so nothing about the process's memory figures changes where an
-        output is stored.
-
-        Under the hood, this method intersects the value returned by
-        ``psutil.virtual_memory().available`` with cgroup memory constraints for the current
-        process, if any.
-        """
-        available = psutil.virtual_memory().available
-        headroom = _cgroup_memory_headroom()
-        if headroom is not None:
-            available = min(available, headroom)
-        return available / (1024 * 1024)
 
     def _get_device_backend_api(self) -> Optional[Any]:
         """Return torch backend module matching the execution device type.
@@ -905,11 +797,6 @@ class InferenceManager:
         float
             Available disk space in megabytes, or 0.0 if path is None or
             cannot be accessed.
-
-        Notes
-        -----
-        This is a diagnostic reading. The offload decision does not consult it:
-        a disk request allocates its file and raises if the filesystem refuses.
         """
         if path is None:
             return 0.0
@@ -947,8 +834,7 @@ class InferenceManager:
         """Estimate safe batch size from the configured memory budget.
 
         Uses pre-computed memory coefficients from profiling to estimate how many
-        elements fit in the batching budget, which is the configured
-        ``memory_budget`` value on every device class.
+        elements fit in the batch budget.
 
         Parameters
         ----------
@@ -982,20 +868,17 @@ class InferenceManager:
 
         Notes
         -----
-        The batch size follows the budget alone on every device class. When the
-        estimate leaves a batch too large, the allocation it triggers raises and
-        the error reaches the caller.
+        ``batch_size`` is a best-effort estimate: it may be inaccurate and does
+        not guarantee that the allocation stays within the memory budget.
         """
-        budget_mb = self.memory_budget
+        budget_mb = self.memory_budget_mb
 
         estimated_bs = MemoryEstimator.estimate_batch_size(
             seq_len, budget_mb, self.enc_name, include_inputs, in_dim
         )
         safe_bs = min(max(1, estimated_bs), max_bs)
 
-        # Floor case: the resolved batch is one element and that element already exceeds the
-        # target, so the batch is about to run over budget. ``estimate_peak_mem`` needs
-        # ``in_dim`` when inputs are counted.
+        # One element can exceed the budget; ``estimate_peak_mem`` needs ``in_dim`` to check that.
         if safe_bs == 1 and (not include_inputs or in_dim is not None):
             smallest_mem = MemoryEstimator.estimate_peak_mem(
                 1, seq_len, self.enc_name, include_inputs, in_dim
@@ -1004,9 +887,7 @@ class InferenceManager:
                 warnings.warn(
                     f"Batch memory budget for '{self.enc_name}' is {budget_mb:.0f}MB, but one "
                     f"element with seq_len={seq_len} needs an estimated {smallest_mem:.0f}MB: the "
-                    f"real footprint will exceed the target budget and inference may run out of "
-                    f"memory. Lower memory_budget only if the device has room; otherwise reduce "
-                    f"the batch dimensions.",
+                    f"real footprint will exceed the target budget and inference may run out of memory.",
                     RuntimeWarning,
                     stacklevel=2,
                 )
@@ -1025,13 +906,7 @@ class InferenceManager:
         shape: Tuple[int, ...],
         dtype: torch.dtype,
     ) -> Tuple[Union[Tensor, DiskTensor], Dict[str, Any]]:
-        """Allocate the output buffer in the requested storage tier.
-
-        ``None`` and ``OffloadMode.GPU`` allocate on the execution device,
-        ``OffloadMode.CPU`` in host memory and ``OffloadMode.DISK`` in a
-        file-backed mapping. Any allocation error propagates: the buffer is never
-        retried in another tier.
-        """
+        """Allocate the output buffer in the requested storage tier."""
         mode_name = "none" if mode is None else mode.name
         info: Dict[str, Any] = {"mode": mode_name, "shape": shape, "dtype": str(dtype)}
         output_mb = self._estimate_tensor_mb(shape, dtype)
@@ -1041,7 +916,6 @@ class InferenceManager:
             return out, info
 
         if mode == OffloadMode.CPU:
-            # Only use pinned memory for smaller allocations
             use_pinned = output_mb <= self.max_pinned_memory_mb
             if self.verbose and not use_pinned:
                 print(
@@ -1122,9 +996,8 @@ class InferenceManager:
         """Execute forward pass with automatic batching and memory management.
 
         This method runs the provided forward function on the inputs, splitting
-        them into batches sized by ``memory_budget`` and writing each batch's
-        output into the requested storage tier. It is the main entry point for
-        running inference through the manager.
+        them into batches sized by ``memory_budget_mb`` and writing each batch's
+        output into the requested storage tier.
 
         Parameters
         ----------
@@ -1156,24 +1029,6 @@ class InferenceManager:
             - ``None`` or ``"gpu"``: tensor on the execution device
             - ``"cpu"``: host tensor (pinned or regular)
             - ``"disk"``: host tensor backed by a memory-mapped file
-
-        Notes
-        -----
-        - Every execution device -- CPU included -- goes through the same
-          auto-batching loop: one batch-size estimate, the same split planning and
-          output write-back. Sizing uses the configured ``memory_budget`` value on
-          every device class, so a batch's target footprint is fixed before the run
-          starts.
-        - The tier is the one the ``offload`` request names. Pinned host memory is
-          used for ``"cpu"`` outputs up to ``max_pinned_memory_mb``, and the disk
-          tier maps a file whose pages are pageable, so it can hold an output larger
-          than host RAM.
-        - A failed allocation raises and the error reaches the caller with the batch
-          size and tier that produced it. An allocation that makes the kernel
-          OOM-kill the process is uncatchable by any handler; the static budget is
-          what keeps a run under the device's limit.
-        - Async copy overlaps device-to-host movement with computation when
-          ``use_async=True`` and the execution device is not the CPU.
         """
         if not self._is_configured:
             raise RuntimeError("InferenceManager must be configured before running inference. Call configure() first.")
@@ -1221,8 +1076,6 @@ class InferenceManager:
         # Estimate output size
         output_mb = self._estimate_tensor_mb(tuple(output_shape), input_dtype, repeat=output_repeat)
 
-        # The output goes where the request says it goes. Nothing here reads free
-        # memory, and a failed allocation is never retried in another tier.
         mode = self.offload_mode
         if self.verbose:
             mode_name = "none" if mode is None else mode.name
@@ -1231,7 +1084,6 @@ class InferenceManager:
                 f"(repeat={output_repeat}), device budget: {budget_mb / 1024:.2f}GB"
             )
 
-        # Identify store-mode caches that need to be accumulated back into the original inputs
         store_cache_keys = {name for name, v in inputs.items() if isinstance(v, KVCache) and not v.is_populated()}
 
         # Single batch case
@@ -1241,14 +1093,11 @@ class InferenceManager:
                 return out
             if mode == OffloadMode.CPU:
                 return out if self.exe_device.type == "cpu" else out.cpu()
-            # DISK: copy the result into the file-backed mapping.
             outputs, _ = self._allocate_output_buffer(mode, tuple(out.shape), input_dtype)
             outputs[...] = out
             outputs.flush()
             return outputs.tensor
 
-        # Multi-batch execution: allocate the output in the requested tier once, then
-        # fill it batch by batch.
         outputs, _ = self._allocate_output_buffer(mode, tuple(output_shape), input_dtype)
 
         # Async copy stages accelerator-to-host movement; a CPU run writes host
@@ -1280,11 +1129,7 @@ class InferenceManager:
         for batch_dict, indices in batch_iterator:
             out = self._run_forward(forward_fn, batch_dict)
 
-            # Accumulate store-mode caches back into the original inputs.
-            # Each batch received a fresh empty KVCache and forward_fn fills
-            # it in-place (e.g., forward_with_cache stores K/V projections
-            # into the cache object it receives).  After the batch completes,
-            # those per-batch entries are copied into the pre-allocated cache.
+            # Each batch fills a fresh KVCache, so copy its entries into the pre-allocated one.
             for cache_key in store_cache_keys:
                 batch_cache = batch_dict[cache_key]
                 if batch_cache.is_populated():
@@ -1299,7 +1144,7 @@ class InferenceManager:
                 outputs[indices] = out
             elif async_copy is not None:
                 async_copy.submit_copy(out, outputs, indices)
-                # Flush once the async manager's byte count crosses disk_flush_mb; it tracks those bytes itself.
+                # The async manager counts the bytes it writes, so flush on its counter.
                 if isinstance(outputs, DiskTensor) and self.disk_flush_mb > 0:
                     if async_copy.get_bytes_written() >= self.disk_flush_mb:
                         outputs.flush()
@@ -1309,7 +1154,6 @@ class InferenceManager:
                 outputs[indices] = out_host
                 bytes_since_flush_mb += out_host.numel() * out_host.element_size() / (1024 * 1024)
 
-                # Periodic flush for disk
                 if isinstance(outputs, DiskTensor) and self.disk_flush_mb > 0:
                     if bytes_since_flush_mb >= self.disk_flush_mb:
                         outputs.flush()
@@ -1318,11 +1162,9 @@ class InferenceManager:
             del out
             del batch_dict
 
-        # Drain async copies
         if async_copy is not None:
             async_copy.drain_all()
 
-        # Final flush
         if isinstance(outputs, DiskTensor):
             outputs.flush()
             return outputs.tensor

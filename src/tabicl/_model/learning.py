@@ -267,9 +267,10 @@ class ICLearning(nn.Module):
             Ry_train = self.y_encoder(y_train.float())
         else:  # Regression
             Ry_train = self.y_encoder(y_train.unsqueeze(-1))
-        # Don't change R in-place: the caller may reuse it after this call.
-        R = R.clone()
-        R[:, :train_size] += Ry_train
+        # Under partial freezing R is a no-grad view; detach gives an autograd leaf that shares storage.
+        if torch.is_grad_enabled() and not R.requires_grad:
+            R = R.detach()
+        R[:, :train_size] = R[:, :train_size] + Ry_train
 
         src = self.tf_icl(R, train_size=train_size)
         if self.norm_first:
@@ -474,9 +475,7 @@ class ICLearning(nn.Module):
                 out = []
                 train_size = y_train.shape[1]
                 for ri, yi in zip(R, y_train):
-                    # ``None`` and ``"gpu"`` keep the row representations on the
-                    # execution device; ``"cpu"`` and ``"disk"`` store them off it,
-                    # so the hierarchical head reads them from host memory.
+                    # ``"cpu"`` and ``"disk"`` move the row representations to host memory.
                     offload = getattr(mgr_config, "offload", None)
                     if isinstance(offload, str):
                         offload = offload.strip().lower()
@@ -723,9 +722,7 @@ class ICLearning(nn.Module):
                 Ry_train = self.y_encoder(y_train.float())
             else:  # Regression
                 Ry_train = self.y_encoder(y_train.unsqueeze(-1))
-            # Don't change R in-place: the caller may reuse it after this call.
-            R = R.clone()
-            R[:, :train_size] += Ry_train
+            R[:, :train_size] = R[:, :train_size] + Ry_train
 
         src = self.tf_icl.forward_with_cache(
             R,

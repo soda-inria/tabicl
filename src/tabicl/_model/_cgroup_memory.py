@@ -1,8 +1,4 @@
-"""Cgroup-aware CPU memory figures.
-
-``_cgroup_memory_headroom`` returns ``limit - usage`` for this process's cgroup.
-(Reported through ``InferenceManager.get_available_cpu_memory``, a diagnostic
-reading; the offload decision does not consult it.)
+"""Cgroup-aware CPU memory headroom for inference offload decisions.
 
 ``psutil.virtual_memory().available`` is the host's free RAM. The real cap for a
 container is ``limit - usage`` on this process's cgroup, which is often not

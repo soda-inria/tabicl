@@ -1,10 +1,4 @@
-"""The offload argument is a request, not a policy.
-
-``offload`` names a storage tier -- ``None``, ``"gpu"``, ``"cpu"`` or ``"disk"``
--- and the manager writes the output there. Nothing in that decision reads free
-device, host or disk memory, and a failed allocation on the requested tier
-raises instead of moving to another one.
-"""
+"""The offload argument selects the storage tier for outputs."""
 
 from __future__ import annotations
 
@@ -105,10 +99,7 @@ def test_offload_defaults_to_none():
 @pytest.mark.parametrize("mode", [None, "gpu", "cpu", "disk"])
 def test_every_offload_mode_runs_with_memory_accessors_raising(monkeypatch, tmp_path, mode):
     """No free-memory or free-disk read happens on any mode, including the choice."""
-    monkeypatch.setattr(inference.psutil, "virtual_memory", _forbid_memory_read)
-    monkeypatch.setattr(inference, "_cgroup_memory_headroom", _forbid_memory_read)
     monkeypatch.setattr(inference.shutil, "disk_usage", _forbid_memory_read)
-    monkeypatch.setattr(InferenceManager, "get_available_cpu_memory", _forbid_memory_read)
     monkeypatch.setattr(InferenceManager, "get_available_disk_space", _forbid_memory_read)
 
     mgr = _manager(offload=mode, disk_offload_dir=str(tmp_path))

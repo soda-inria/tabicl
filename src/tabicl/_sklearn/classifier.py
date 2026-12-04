@@ -173,7 +173,6 @@ class TabICLClassifier(ClassifierMixin, TabICLBaseEstimator):
         Storage tier for column-wise embedding outputs during inference.
         Column-wise embedding produces a large tensor of shape
         (batch_size, n_rows, n_columns, embed_dim) which is the main memory bottleneck.
-        The output is written to the named tier, or the allocation raises.
         - ``None``: No offloading. The output stays on the execution device (default).
         - ``'gpu'``: Keep the output in device memory.
         - ``'cpu'``: Offload to CPU memory.
