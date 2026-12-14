@@ -82,10 +82,9 @@ def _cpu_manager(**kwargs) -> InferenceManager:
     return mgr
 
 
-def test_floor_case_warns_when_one_element_exceeds_the_budget(monkeypatch):
+def test_floor_case_warns_when_one_element_exceeds_the_budget():
     """A sequence that cannot fit even as one element emits a warning."""
     mgr = _cpu_manager(memory_budget_mb=1024.0)  # budget == 1024 MB
-    monkeypatch.setattr(mgr, "_get_device_backend_api", lambda: None)
 
     seq_len = 400_000
     with pytest.warns(RuntimeWarning, match="exceed the target budget"):
@@ -281,7 +280,6 @@ def test_memory_budget_mb_is_the_batch_budget(monkeypatch):
     mgr = InferenceManager(enc_name="tf_col", out_dim=4)
     mgr.configure(device="cpu", use_amp=False, use_fa3=False, use_async=False, memory_budget_mb=512.0)
     mgr.exe_device = torch.device("mps")
-    monkeypatch.setattr(mgr, "_get_device_backend_api", lambda: None)
     monkeypatch.setattr(mgr, "_to_exe_device", lambda tensor: tensor)
     budget_mb, batch_size = mgr.estimate_safe_batch_size(seq_len=10_000, include_inputs=True, in_dim=8)
     assert budget_mb == pytest.approx(512.0)

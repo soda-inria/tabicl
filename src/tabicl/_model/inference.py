@@ -192,7 +192,7 @@ class OffloadMode(Enum):
 
     ``None``, represented by an absent mode, keeps the output on the execution
     device. ``CPU`` and ``CPU_NOPIN`` offload it to host memory, and ``DISK`` to
-    a file-backed memory mapping. Device memory is the absent mode.
+    a file-backed memory mapping.
     """
 
     CPU = auto()  # Offload to CPU memory
@@ -593,10 +593,6 @@ class AsyncCopyManager:
         """Reset the bytes written counter."""
         self._bytes_written = 0.0
 
-    def clear(self) -> None:
-        """Clear pending copies without completing them."""
-        self._pending.clear()
-
 
 class InferenceManager:
     """Manages memory-efficient model inference by automatically batching inputs.
@@ -842,35 +838,6 @@ class InferenceManager:
             f"offload must be one of None, 'cpu', 'cpu-nopin' or 'disk' "
             f"(default None: no offloading); got {offload!r}"
         )
-
-    def _get_device_backend_api(self) -> Optional[Any]:
-        """Return torch backend module matching the execution device type.
-
-        This relies on common backend naming conventions where
-        ``torch.device("<backend>").type == "<backend>"`` and backend-specific
-        APIs live under ``torch.<backend>`` (e.g. ``torch.cuda``, ``torch.xpu``).
-        """
-        backend_name = self.exe_device.type
-        backend_api = getattr(torch, backend_name, None)
-        if backend_api is None:
-            return None
-
-        is_available = getattr(backend_api, "is_available", None)
-        if callable(is_available) and not is_available():
-            return None
-
-        return backend_api
-
-    def _empty_backend_cache(self, backend_api: Optional[Any] = None) -> None:
-        """Best-effort cache clearing for the current execution backend."""
-        if backend_api is None:
-            backend_api = self._get_device_backend_api()
-        if backend_api is None:
-            return
-
-        empty_cache = getattr(backend_api, "empty_cache", None)
-        if callable(empty_cache):
-            empty_cache()
 
     def _is_tensor_on_exe_device(self, tensor: Tensor) -> bool:
         """Return whether the tensor is already on the configured execution device."""
