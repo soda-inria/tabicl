@@ -3,12 +3,10 @@ from __future__ import annotations
 import os
 import uuid
 import math
-import shutil
 import warnings
 import weakref
 import itertools
 from enum import Enum, auto
-from dataclasses import dataclass
 from collections import OrderedDict
 from typing import List, Tuple, Dict, Callable, Iterator, Literal, Optional, Any, Union
 
@@ -198,27 +196,6 @@ class OffloadMode(Enum):
     CPU = auto()  # Offload to CPU memory
     CPU_NOPIN = auto()  # Offload to CPU memory without pinning
     DISK = auto()  # Offload to disk via memory-mapped files
-
-
-@dataclass
-class OffloadConfig:
-    """Configuration for offloading behavior."""
-
-    mode: Optional[OffloadMode] = None
-
-    # CPU options
-    max_pinned_memory_mb: float = 32768.0  # Max pinned memory (32GB default), use regular memory above this
-
-    # Disk options
-    disk_offload_dir: Optional[str] = None  # Directory for memory-mapped files
-    disk_flush_mb: float = 2048.0  # Flush memmap after writing this many MB
-    disk_cleanup: bool = True  # Auto-cleanup disk files via weakref
-    disk_file_prefix: str = ""  # Prefix for disk files
-    disk_dtype: Optional[torch.dtype] = None  # Override dtype for disk storage
-
-    # Async options
-    use_async: bool = True  # Use async D2H copy
-    async_depth: int = 4  # Number of pending async copies before blocking
 
 
 class PinnedBufferPool:
@@ -842,29 +819,6 @@ class InferenceManager:
     def _is_tensor_on_exe_device(self, tensor: Tensor) -> bool:
         """Return whether the tensor is already on the configured execution device."""
         return isinstance(tensor, torch.Tensor) and devices_match(tensor.device, self.exe_device)
-
-    def get_available_disk_space(self, path: Optional[str]) -> float:
-        """Get available disk space at the specified path in MB.
-
-        Parameters
-        ----------
-        path : Optional[str]
-            Path to check for available disk space. Directory will be created
-            if it doesn't exist. If None, returns 0.0.
-
-        Returns
-        -------
-        float
-            Available disk space in megabytes, or 0.0 if path is None or
-            cannot be accessed.
-        """
-        if path is None:
-            return 0.0
-        try:
-            os.makedirs(path, exist_ok=True)
-            return shutil.disk_usage(path).free / (1024 * 1024)
-        except OSError:
-            return 0.0
 
     def _estimate_tensor_mb(self, shape: Tuple[int, ...], dtype: torch.dtype, repeat: int = 1) -> float:
         """Estimate tensor size in MB.
