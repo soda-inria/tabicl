@@ -18,15 +18,7 @@ from torch import Tensor
 
 from .kv_cache import KVCache
 from .attention import flash_attn3_toggle
-from .inference_config import (
-    _OFFLOAD_AUTO_WARNING,
-    _OFFLOAD_CPU_NOPIN_ERROR,
-    _OFFLOAD_ERROR,
-    _OFFLOAD_GPU_WARNING,
-    _warn_cpu_device_offload,
-    _warn_deprecation,
-    _warn_offload_spelling,
-)
+from .inference_config import _OFFLOAD_TIERS, _resolve_offload
 from .._torch_devices import resolve_torch_device
 
 
@@ -207,11 +199,8 @@ class OffloadMode(Enum):
 
 
 # Tier names used in configurations and in ``InferenceManager.configure``.
-_OFFLOAD_MODES = {
-    "cpu": OffloadMode.CPU,
-    "cpu-nopin": OffloadMode.CPU_NOPIN,
-    "disk": OffloadMode.DISK,
-}
+# The accepted names live in the config layer; this maps each to its enum.
+_OFFLOAD_MODES = {name: OffloadMode[name.upper().replace("-", "_")] for name in _OFFLOAD_TIERS}
 _OFFLOAD_MODE_NAMES = {mode: name for name, mode in _OFFLOAD_MODES.items()}
 
 
@@ -779,45 +768,16 @@ class InferenceManager:
         self._is_configured = True
 
     def _normalize_offload(self, offload: Any) -> Optional[OffloadMode]:
-        """Normalize an offload request to ``None`` or an ``OffloadMode``.
+        """Map an offload request to ``None`` or an ``OffloadMode``.
 
-        On a CPU execution device ``"cpu-nopin"`` raises :class:`ValueError` and
-        every other non-``None`` value but ``"disk"`` resolves to ``None`` with
-        one :class:`DeprecationWarning`. Invalid values raise
-        :class:`ValueError`.
+        The rules that decide the value live in
+        :func:`tabicl._model.inference_config._resolve_offload`; this method only
+        turns an ``OffloadMode`` into its tier name and the resolved name back
+        into the enum.
         """
-        if offload is None:
-            return None
-
-        if isinstance(offload, bool):
-            tier = "cpu-nopin" if offload else None
-        elif isinstance(offload, OffloadMode):
-            tier = _OFFLOAD_MODE_NAMES[offload]
-        elif isinstance(offload, str):
-            key = offload.strip().lower()
-            if key in _OFFLOAD_MODES:
-                tier = key
-            elif key in ("auto", "gpu"):
-                tier = None
-            else:
-                raise ValueError(_OFFLOAD_ERROR.format(value=offload))
-        else:
-            raise ValueError(_OFFLOAD_ERROR.format(value=offload))
-
-        if self.exe_device.type == "cpu" and tier != "disk":
-            if tier == "cpu-nopin" and not isinstance(offload, bool):
-                raise ValueError(_OFFLOAD_CPU_NOPIN_ERROR)
-            _warn_cpu_device_offload(offload)
-            return None
-
-        if isinstance(offload, str):
-            if tier is None:
-                if offload.strip().lower() == "auto":
-                    _warn_deprecation(_OFFLOAD_AUTO_WARNING)
-                else:
-                    _warn_deprecation(_OFFLOAD_GPU_WARNING.format(passed=offload))
-            elif offload != tier:
-                _warn_offload_spelling(offload, tier)
+        if isinstance(offload, OffloadMode):
+            offload = _OFFLOAD_MODE_NAMES[offload]
+        tier = _resolve_offload(offload, self.exe_device)
         return None if tier is None else _OFFLOAD_MODES[tier]
 
     def _is_tensor_on_exe_device(self, tensor: Tensor) -> bool:
