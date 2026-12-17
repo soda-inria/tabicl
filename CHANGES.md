@@ -14,8 +14,8 @@ Behavior Changes
 API changes
 -----------
 
--  The top-level parameter `offload_mode`  of `TabICLClassifier` and
-  `TabICLRegressor` now defauls to `None`. It accepts the names `"cpu"`,
+-  The top-level parameter `offload_mode` of `TabICLClassifier` and
+  `TabICLRegressor` now defaults to `None`. It accepts the names `"cpu"`,
   `"cpu-nopin"` and `"disk"`. `None` (the default) keeps outputs on the execution
   device, `"cpu"` in host memory and `"disk"` in a file-backed memory mapping. A
   spelling with a different case or surrounding whitespace (`"CPU"`, `" disk "`)
@@ -32,18 +32,18 @@ API changes
 - new value `offload_mode="cpu-nopin"` offloads outputs to CPU memory without
   pinning, which suits unified-memory devices.
 
-- On a CPU execution device, `offload_mode="cpu"` behaves as `None` and emits a
-  `DeprecationWarning`, and the next release will raise an error there. The value
-  keeps its meaning on an accelerator. `offload_mode="cpu-nopin"` raises
-  `ValueError` on a CPU execution device, since it describes the host memory of
-  an accelerator.
+- On a CPU execution device, `offload_mode="cpu-nopin"` raises `ValueError`.
+  `"cpu"`, `"gpu"`, `"auto"`, `True`, `False` and their case or whitespace
+  variants behave as `None` there and emit a `DeprecationWarning`, and the next
+  release will raise an error on a CPU execution device for them. Each keeps its
+  meaning on an accelerator.
 
-- `offload_mode="disk"` can now also runs on a CPU execution device It requires
-  `disk_offload_dir`
+- `offload_mode="disk"` can now also run on a CPU execution device. It requires
+  `disk_offload_dir`.
 
 - `memory_budget_mb` is a new top-level parameter of `TabICLClassifier` and
   `TabICLRegressor`, defaulting to `1024`. It sets the target memory budget in
-  MB for auto-atching at every inference stage. Each stage sizes its batches
+  MB for auto-batching at every inference stage. Each stage sizes its batches
   from a best-effort estimate of the working memory it needs, so a smaller
   budget produces more, smaller batches. It is a best-effort estimate: it can
   overshoot the allocation target or be too conservative, users can optimize

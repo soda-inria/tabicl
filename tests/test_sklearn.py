@@ -69,7 +69,7 @@ def test_offload_mode_defaults_to_none_and_deprecates_auto():
     assert TabICLClassifier().offload_mode is None
     assert TabICLRegressor().offload_mode is None
     with pytest.warns(DeprecationWarning, match="offload='auto' is deprecated"):
-        config = MgrConfig(offload="auto")
+        config = MgrConfig(device="cuda", offload="auto")
     assert config.offload is None
 
 

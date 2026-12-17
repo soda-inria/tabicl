@@ -15,9 +15,7 @@ _OFFLOAD_ERROR = (
     "(default None: no offloading); got {value!r}"
 )
 
-# Configuration keys that 2.3.0 still accepts and discards. They are not in
-# ``MgrConfig._ALLOWED_KEYS``, so a config never stores them and nothing
-# reaches ``InferenceManager``.
+# Configuration keys accepted and discarded for compatibility.
 _DEPRECATED_KEYS = frozenset(
     {
         "min_batch_size",
@@ -40,8 +38,6 @@ _OFFLOAD_AUTO_WARNING = (
     "it is identical and silences this warning. It will be removed in the next release."
 )
 
-# ``"gpu"`` selects no offloading, the same request as ``None``, so ``MgrConfig``
-# resolves it to ``None`` before the tier check runs.
 _OFFLOAD_GPU_WARNING = (
     "offload={passed!r} is deprecated and behaves exactly as None; pass None instead, "
     "it is identical and silences this warning. It will be removed in the next release."
@@ -53,22 +49,14 @@ _OFFLOAD_SPELLING_WARNING = (
     "spelling is accepted in the next release."
 )
 
-# ``True`` and ``False`` are the boolean spellings that shipped in 2.2.1,
-# kept so a configuration written for that release keeps working.
 _OFFLOAD_BOOL_WARNING = (
     "offload={passed!r} is deprecated and behaves exactly as {replacement!r}; pass "
     "{replacement!r} instead. It will be removed in the next release."
 )
 
-# A CPU execution device keeps the output in host memory, so a
-# ``"cpu"`` request describes no transfer: the value resolves to
-# ``None`` here, it warns today, and the next release refuses it.
-# ``"cpu-nopin"`` names the host memory of an accelerator, so a CPU
-# execution device refuses it.
 _OFFLOAD_CPU_DEVICE_WARNING = (
-    "offload='cpu' behaves exactly as None on a CPU execution device, where the "
-    "output already lives in host memory; pass None instead. It will raise an "
-    "error on a CPU execution device in the next release."
+    "offload={passed!r} has no effect on a CPU execution device; pass None instead. "
+    "It will raise an error on a CPU execution device in the next release."
 )
 
 _OFFLOAD_CPU_NOPIN_ERROR = (
@@ -83,10 +71,8 @@ _OFFLOAD_TIERS = ("cpu", "cpu-nopin", "disk")
 def _warn_deprecation(message):
     """Report a deprecation notice at the first frame outside ``tabicl``.
 
-    A notice is raised through ``MgrConfig`` construction, a config update or
-    ``InferenceManager.configure``, so the number of library frames above the
-    warning varies. Reporting the first frame outside ``tabicl`` names the call
-    the user wrote in every case.
+    Calls reach the warning through ``MgrConfig`` or ``InferenceManager.configure``,
+    so the number of library frames above it varies.
     """
     stacklevel = 2
     frame = sys._getframe(1)
@@ -96,80 +82,55 @@ def _warn_deprecation(message):
     warnings.warn(message, DeprecationWarning, stacklevel=stacklevel)
 
 
-def _warn_cpu_device_offload():
-    """Warn that ``offload="cpu"`` behaves as ``None`` on a CPU execution device."""
-    _warn_deprecation(_OFFLOAD_CPU_DEVICE_WARNING)
+def _warn_cpu_device_offload(passed):
+    """Warn that an offload value has no effect on a CPU execution device."""
+    _warn_deprecation(_OFFLOAD_CPU_DEVICE_WARNING.format(passed=passed))
 
 
-def _resolve_cpu_device_offload(tier, exe_device):
-    """Resolve a CPU storage tier against a CPU execution device.
+def _resolve_offload(value, exe_device):
+    """Resolve an ``offload`` value to ``None`` or a canonical tier name.
 
-    ``"cpu"`` asks for the placement a CPU execution device already has, so it
-    resolves to ``None`` with a :class:`DeprecationWarning`. ``"cpu-nopin"``
-    names the host memory of an accelerator, so a CPU execution device raises
-    :class:`ValueError`.
-
-    Parameters
-    ----------
-    tier : str or None
-        Canonical tier name, or ``None`` for no offloading.
-    exe_device : torch.device
-        Execution device resolved from the configuration.
-
-    Returns
-    -------
-    str or None
-        ``None`` or a canonical tier name.
+    On a CPU execution device ``"cpu-nopin"`` raises :class:`ValueError` and
+    every other non-``None`` value but ``"disk"`` resolves to ``None`` with one
+    :class:`DeprecationWarning`. Invalid values raise :class:`ValueError`.
     """
-    if tier is None or exe_device.type != "cpu":
-        return tier
-    if tier == "cpu":
-        _warn_cpu_device_offload()
+    if value is None:
         return None
-    if tier == "cpu-nopin":
-        raise ValueError(_OFFLOAD_CPU_NOPIN_ERROR)
+    if isinstance(value, bool):
+        tier = "cpu-nopin" if value else None
+    elif isinstance(value, str):
+        key = value.strip().lower()
+        if key in _OFFLOAD_TIERS:
+            tier = key
+        elif key in ("auto", "gpu"):
+            tier = None
+        else:
+            raise ValueError(_OFFLOAD_ERROR.format(value=value))
+    else:
+        raise ValueError(_OFFLOAD_ERROR.format(value=value))
+
+    if exe_device.type == "cpu" and tier != "disk":
+        if tier == "cpu-nopin" and not isinstance(value, bool):
+            raise ValueError(_OFFLOAD_CPU_NOPIN_ERROR)
+        _warn_cpu_device_offload(value)
+        return None
+
+    if isinstance(value, bool):
+        replacement = "cpu-nopin" if value else None
+        _warn_deprecation(_OFFLOAD_BOOL_WARNING.format(passed=value, replacement=replacement))
+    elif tier is None:
+        if value.strip().lower() == "auto":
+            _warn_deprecation(_OFFLOAD_AUTO_WARNING)
+        else:
+            _warn_deprecation(_OFFLOAD_GPU_WARNING.format(passed=value))
+    elif value != tier:
+        _warn_offload_spelling(value, tier)
     return tier
 
 
 def _warn_offload_spelling(passed, canonical):
     """Warn that ``passed`` is a deprecated spelling of ``canonical``."""
     _warn_deprecation(_OFFLOAD_SPELLING_WARNING.format(passed=passed, canonical=canonical))
-
-
-def _is_auto_offload(value) -> bool:
-    """Return whether ``value`` is the deprecated ``offload="auto"`` alias."""
-    return isinstance(value, str) and value.strip().lower() == "auto"
-
-
-def _is_gpu_offload(value) -> bool:
-    """Return whether ``value`` is the deprecated ``offload="gpu"`` alias."""
-    return isinstance(value, str) and value.strip().lower() == "gpu"
-
-
-def _validate_offload(value):
-    """Accept ``None``, a deprecated alias or a tier name in any spelling.
-
-    A tier name written with a different case or with surrounding whitespace is
-    deprecated: it is accepted with a :class:`DeprecationWarning` here, and the
-    next release accepts the canonical spelling only.
-
-    ``MgrConfig`` resolves the deprecated aliases before this check runs: it
-    warns about ``"auto"`` and stores ``None`` in its place, warns about
-    ``"gpu"`` and stores ``None``, and warns about ``True`` and ``False`` and
-    stores ``"cpu-nopin"`` and ``None``. The check therefore never sees a
-    boolean or ``"gpu"``.
-    """
-    if value is None:
-        return True
-    if isinstance(value, str):
-        canonical = value.strip().lower()
-        if canonical in _OFFLOAD_TIERS:
-            if canonical != value:
-                _warn_offload_spelling(value, canonical)
-            return True
-        if canonical == "auto":
-            return True
-    raise ValueError(_OFFLOAD_ERROR.format(value=value))
 
 
 class MgrConfig:
@@ -194,29 +155,14 @@ class MgrConfig:
 
       - ``None`` (default): No offloading. The output stays on the execution device.
       - ``"cpu"``: Offload to CPU memory. Uses pinned memory for outputs up to
-        ``max_pinned_memory_mb``, regular memory above that. On a CPU execution
-        device the output already lives in host memory, so the value is
-        deprecated there: it behaves as ``None`` and emits a
-        :class:`DeprecationWarning`, and the next release raises an error on
-        such a device. The value keeps its meaning on an accelerator.
+        ``max_pinned_memory_mb``, regular memory above that.
       - ``"cpu-nopin"``: Offload to CPU memory without pinning. Use on unified
-        memory, where a pinned buffer cannot be paged. It applies to the host
-        memory of an accelerator, so a CPU execution device raises
-        :class:`ValueError`.
+        memory, where a pinned buffer cannot be paged.
       - ``"disk"``: Offload to a file-backed memory mapping.
-      - ``"gpu"``: Deprecated alias of ``None``. Accepted with a
-        :class:`DeprecationWarning`, stores ``None``, and is removed in the next
-        release.
-      - ``"auto"``: Deprecated alias of ``None``. Accepted with a
-        :class:`DeprecationWarning`, stores ``None``, and is removed in the next
-        release.
-      - ``True``: Deprecated alias of ``"cpu-nopin"``. Accepted with a
-        :class:`DeprecationWarning`, stores ``"cpu-nopin"``, and is removed in
-        the next release. A CPU execution device refuses it, since it selects
-        ``"cpu-nopin"``.
-      - ``False``: Deprecated alias of ``None``. Accepted with a
-        :class:`DeprecationWarning`, stores ``None``, and is removed in the next
-        release.
+
+      On a CPU execution device ``"cpu-nopin"`` raises :class:`ValueError`,
+      ``"disk"`` keeps its disk behaviour, and every other non-``None`` value
+      behaves as ``None`` with one :class:`DeprecationWarning`.
 
     **CPU offloading:**
 
@@ -242,9 +188,8 @@ class MgrConfig:
     ---------------
     ``min_batch_size``, ``safety_factor``, ``unified_memory_safety_factor``,
     ``auto_offload_threshold``, ``cpu_safety_factor``, ``disk_min_free_mb`` and
-    ``disk_safety_factor`` are accepted in 2.3.0 with a
-    :class:`DeprecationWarning`. They have no effect: the value is discarded and
-    the key is not stored on the config. They are removed in the next release.
+    ``disk_safety_factor`` are accepted with a :class:`DeprecationWarning` and
+    discarded.
     """
 
     _ALLOWED_KEYS = {
@@ -285,10 +230,10 @@ class MgrConfig:
             "validator": lambda x: x > 0,
             "error_msg": "memory_budget_mb must be a positive number",
         },
-        # A tier name or None has no single Python type, so ``_validate_offload`` checks it.
+        # A tier name or None has no single Python type, so ``_resolve_offload`` checks it.
         "offload": {
             "expected_type": object,
-            "validator": _validate_offload,
+            "validator": None,
             "error_msg": _OFFLOAD_ERROR,
         },
         # CPU offloading
@@ -336,11 +281,7 @@ class MgrConfig:
         return {k: getattr(self, k) for k in self.keys()}.items()
 
     def _validate_device_first(self, items):
-        """Validate ``device`` before the other keys.
-
-        ``offload`` is judged against the execution device, and a caller may
-        list the two keys in either order, so the device is stored first.
-        """
+        """Store ``device`` before the other keys, since ``offload`` depends on it."""
         items = list(items)
         for key, value in items:
             if key == "device":
@@ -350,19 +291,7 @@ class MgrConfig:
                 self._validate_and_set(key, value)
 
     def _validate_and_set(self, key, value):
-        """Validate parameter type and value before setting.
-
-        A key in ``_DEPRECATED_KEYS`` warns with :class:`DeprecationWarning` and
-        is dropped: nothing is stored, so the key never appears in ``keys()``,
-        ``items()`` or a pickled config, and no value reaches
-        ``InferenceManager``.
-
-        A deprecated ``offload`` alias warns here and is stored in the form it
-        selects, so a consumer of the config reads one canonical value.
-
-        A CPU tier on a CPU execution device is resolved here by
-        :func:`_resolve_cpu_device_offload`.
-        """
+        """Validate a parameter and store it, or warn and discard a deprecated key."""
         if key in _DEPRECATED_KEYS:
             _warn_deprecation(_DEPRECATED_KEY_WARNING.format(key=key))
             return
@@ -370,18 +299,10 @@ class MgrConfig:
         if key not in self._ALLOWED_KEYS:
             raise KeyError(f"Invalid config key: {key}. Allowed keys: {self._ALLOWED_KEYS}")
 
-        if key == "offload" and _is_auto_offload(value):
-            _warn_deprecation(_OFFLOAD_AUTO_WARNING)
-            value = None
-
-        if key == "offload" and _is_gpu_offload(value):
-            _warn_deprecation(_OFFLOAD_GPU_WARNING.format(passed=value))
-            value = None
-
-        if key == "offload" and isinstance(value, bool):
-            replacement = "cpu-nopin" if value else None
-            _warn_deprecation(_OFFLOAD_BOOL_WARNING.format(passed=value, replacement=replacement))
-            value = replacement
+        if key == "offload":
+            device = resolve_torch_device(getattr(self, "device", None))
+            setattr(self, key, _resolve_offload(value, device))
+            return
 
         type_spec = self._TYPE_SPECS.get(key)
         expected_type = type_spec["expected_type"]
@@ -393,17 +314,6 @@ class MgrConfig:
 
         if validator and not validator(value):
             raise ValueError(error_msg)
-
-        # Store the canonical spelling: a manager receives the value from this
-        # config, and the deprecation notice belongs to this construction.
-        if key == "offload" and isinstance(value, str):
-            value = value.strip().lower()
-
-        # The execution device decides what a CPU tier request means. It is
-        # resolved from the stored device, which the caller may leave unset.
-        if key == "offload" and value in ("cpu", "cpu-nopin"):
-            device = getattr(self, "device", None)
-            value = _resolve_cpu_device_offload(value, resolve_torch_device(device))
 
         setattr(self, key, value)
 
@@ -461,9 +371,10 @@ class InferenceConfig:
 
     ``offload`` names the storage tier for outputs: ``None`` keeps them on the
     execution device, ``"cpu"`` in host memory and ``"disk"`` in a file-backed
-    mapping. A CPU execution device already holds the output in host memory, so
-    ``"cpu"`` behaves as ``None`` there with a :class:`DeprecationWarning`, and
-    ``"cpu-nopin"`` is refused with :class:`ValueError`.
+    mapping. On a CPU execution device ``"cpu-nopin"`` raises
+    :class:`ValueError`, ``"disk"`` keeps its disk behaviour, and every other
+    non-``None`` value behaves as ``None`` with one
+    :class:`DeprecationWarning`.
     """
 
     COL_CONFIG: MgrConfig = None

@@ -294,5 +294,5 @@ def test_offload_defaults_to_none_and_deprecates_auto():
     mgr.configure(device="cpu", use_amp=False, use_fa3=False, use_async=False)
     assert mgr.offload_mode is None
     with pytest.warns(DeprecationWarning, match="offload='auto' is deprecated"):
-        mgr.configure(offload="auto")
+        mgr.configure(device="cuda", offload="auto")
     assert mgr.offload_mode is None

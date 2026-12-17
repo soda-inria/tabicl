@@ -20,9 +20,7 @@ ERROR_RE = (
 
 OFFLOAD_AUTO_RE = r"offload='auto' is deprecated and behaves exactly as None"
 
-OFFLOAD_CPU_DEVICE_RE = (
-    r"offload='cpu' behaves exactly as None on a CPU execution device"
-)
+OFFLOAD_CPU_DEVICE_RE = r"offload=.* has no effect on a CPU execution device"
 OFFLOAD_CPU_NOPIN_RE = (
     r"offload='cpu-nopin' stores the output in host memory without pinning, which "
     r"applies to the host memory of an accelerator"
@@ -102,11 +100,13 @@ def test_auto_alias_is_accepted_and_warns(value):
     """``offload="auto"`` is the deprecated spelling of ``None``."""
     mgr = InferenceManager(enc_name="tf_col", out_dim=4)
     with pytest.warns(DeprecationWarning, match=OFFLOAD_AUTO_RE):
-        mgr.configure(device="cpu", use_amp=False, use_fa3=False, use_async=False, offload=value)
+        mgr.configure(
+            device="cuda", use_amp=False, use_fa3=False, use_async=False, offload=value
+        )
     assert mgr.offload_mode is None
 
     with pytest.warns(DeprecationWarning, match=OFFLOAD_AUTO_RE):
-        assert MgrConfig(offload=value).offload is None
+        assert MgrConfig(device="cuda", offload=value).offload is None
 
 
 def test_config_layer_accepts_the_accelerator_tier_names():
@@ -123,26 +123,47 @@ def test_config_layer_stores_the_canonical_tier_name():
 
 
 # ---------------------------------------------------------------------------
-# The CPU execution device: the output is in host memory already
+# The CPU execution device: deprecated values are None, cpu-nopin is refused
 # ---------------------------------------------------------------------------
 
+CPU_ALIAS_VALUES = ["cpu", "gpu", "auto", True, False, "CPU", " cpu ", "AUTO"]
 
-def test_cpu_tier_resolves_to_none_on_a_cpu_device_with_one_warning():
+CPU_NOPIN_SPELLINGS = ["cpu-nopin", "CPU-NOPIN", " cpu-nopin "]
+
+
+@pytest.mark.parametrize("value", CPU_ALIAS_VALUES)
+def test_deprecated_values_resolve_to_none_on_a_cpu_device(value):
     """A CPU execution device holds the output in host memory already."""
     mgr = InferenceManager(enc_name="tf_col", out_dim=4)
     with pytest.warns(DeprecationWarning, match=OFFLOAD_CPU_DEVICE_RE) as records:
-        mgr.configure(device="cpu", use_amp=False, use_fa3=False, use_async=False, offload="cpu")
+        mgr.configure(device="cpu", use_amp=False, use_fa3=False, use_async=False, offload=value)
     assert len(records) == 1
     assert mgr.offload_mode is None
 
 
-def test_cpu_nopin_is_refused_on_a_cpu_device():
+@pytest.mark.parametrize("value", CPU_ALIAS_VALUES)
+def test_the_config_layer_aliases_the_same_values_to_none_on_a_cpu_device(value):
+    """One notice per construction, whatever order the keys arrive in."""
+    with pytest.warns(DeprecationWarning, match=OFFLOAD_CPU_DEVICE_RE) as records:
+        config = MgrConfig(offload=value, device="cpu")
+    assert len(records) == 1
+    assert config.offload is None
+
+
+@pytest.mark.parametrize("value", CPU_NOPIN_SPELLINGS)
+def test_cpu_nopin_is_refused_on_a_cpu_device(value):
     """The unpinned host tier describes the host memory of an accelerator."""
     mgr = InferenceManager(enc_name="tf_col", out_dim=4)
     with pytest.raises(ValueError, match=OFFLOAD_CPU_NOPIN_RE):
         mgr.configure(
-            device="cpu", use_amp=False, use_fa3=False, use_async=False, offload="cpu-nopin"
+            device="cpu", use_amp=False, use_fa3=False, use_async=False, offload=value
         )
+
+
+@pytest.mark.parametrize("value", CPU_NOPIN_SPELLINGS)
+def test_the_config_layer_refuses_cpu_nopin_on_a_cpu_device(value):
+    with pytest.raises(ValueError, match=OFFLOAD_CPU_NOPIN_RE):
+        MgrConfig(offload=value, device="cpu")
 
 
 @pytest.mark.parametrize("value", [None, "disk"])
