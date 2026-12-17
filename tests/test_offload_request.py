@@ -66,18 +66,21 @@ def _force_multiple_batches(monkeypatch, mgr: InferenceManager) -> None:
         (None, None),
         ("cpu", OffloadMode.CPU),
         ("cpu-nopin", OffloadMode.CPU_NOPIN),
-        ("CPU-NOPIN", OffloadMode.CPU_NOPIN),
-        (" disk ", OffloadMode.DISK),
+        ("disk", OffloadMode.DISK),
     ],
 )
-def test_offload_accepts_none_and_the_accelerator_tiers(value, expected, tmp_path):
-    """Every tier name keeps its meaning when the execution device is an accelerator."""
+def test_configure_accepts_none_and_the_canonical_tier_names(value, expected, tmp_path):
+    """Each canonical tier name selects its mode."""
     mgr = _manager(device="cuda", offload=value, disk_offload_dir=str(tmp_path))
     assert mgr.offload_mode is expected
 
 
-@pytest.mark.parametrize("value", ["true", "false", "", "   ", "pcie", 1, 1.5])
-def test_offload_rejects_every_other_value_with_the_accepted_set(value):
+@pytest.mark.parametrize(
+    "value",
+    ["true", "false", "", "   ", "pcie", 1, 1.5, "gpu", "auto", "CPU", " disk ", True, False],
+)
+def test_configure_rejects_every_other_value_with_the_accepted_set(value):
+    """The manager takes the resolved value; ``MgrConfig`` interprets a request."""
     with pytest.raises(ValueError, match=ERROR_RE):
         _manager(offload=value)
 
@@ -103,13 +106,6 @@ def test_config_layer_rejects_the_same_values(value):
 @pytest.mark.parametrize("value", ["auto", "AUTO", " Auto "])
 def test_auto_alias_is_accepted_and_warns(value):
     """``offload="auto"`` is the deprecated spelling of ``None``."""
-    mgr = InferenceManager(enc_name="tf_col", out_dim=4)
-    with pytest.warns(DeprecationWarning, match=OFFLOAD_AUTO_RE):
-        mgr.configure(
-            device="cuda", use_amp=False, use_fa3=False, use_async=False, offload=value
-        )
-    assert mgr.offload_mode is None
-
     with pytest.warns(DeprecationWarning, match=OFFLOAD_AUTO_RE):
         assert MgrConfig(device="cuda", offload=value).offload is None
 
@@ -128,7 +124,8 @@ def test_config_layer_stores_the_canonical_tier_name():
 
 
 # ---------------------------------------------------------------------------
-# The CPU execution device: deprecated values are None, cpu-nopin is refused
+# The CPU execution device: the config layer resolves deprecated values to None
+# and refuses cpu-nopin
 # ---------------------------------------------------------------------------
 
 CPU_ALIAS_VALUES = ["cpu", "gpu", "auto", True, False, "CPU", " cpu ", "AUTO"]
@@ -136,14 +133,10 @@ CPU_ALIAS_VALUES = ["cpu", "gpu", "auto", True, False, "CPU", " cpu ", "AUTO"]
 CPU_NOPIN_SPELLINGS = ["cpu-nopin", "CPU-NOPIN", " cpu-nopin "]
 
 
-@pytest.mark.parametrize("value", CPU_ALIAS_VALUES)
-def test_deprecated_values_resolve_to_none_on_a_cpu_device(value):
-    """A CPU execution device holds the output in host memory already."""
-    mgr = InferenceManager(enc_name="tf_col", out_dim=4)
-    with pytest.warns(DeprecationWarning, match=OFFLOAD_CPU_DEVICE_RE) as records:
-        mgr.configure(device="cpu", use_amp=False, use_fa3=False, use_async=False, offload=value)
-    assert len(records) == 1
-    assert mgr.offload_mode is None
+def test_configure_maps_the_canonical_names_on_a_cpu_device():
+    """The CPU execution device rule sits in the config layer, so a name maps on either device."""
+    mgr = _manager(device="cpu", offload="cpu-nopin")
+    assert mgr.offload_mode is OffloadMode.CPU_NOPIN
 
 
 @pytest.mark.parametrize("value", CPU_ALIAS_VALUES)
@@ -153,16 +146,6 @@ def test_the_config_layer_aliases_the_same_values_to_none_on_a_cpu_device(value)
         config = MgrConfig(offload=value, device="cpu")
     assert len(records) == 1
     assert config.offload is None
-
-
-@pytest.mark.parametrize("value", CPU_NOPIN_SPELLINGS)
-def test_cpu_nopin_is_refused_on_a_cpu_device(value):
-    """The unpinned host tier describes the host memory of an accelerator."""
-    mgr = InferenceManager(enc_name="tf_col", out_dim=4)
-    with pytest.raises(ValueError, match=OFFLOAD_CPU_NOPIN_RE):
-        mgr.configure(
-            device="cpu", use_amp=False, use_fa3=False, use_async=False, offload=value
-        )
 
 
 @pytest.mark.parametrize("value", CPU_NOPIN_SPELLINGS)

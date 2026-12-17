@@ -18,7 +18,7 @@ from torch import Tensor
 
 from .kv_cache import KVCache
 from .attention import flash_attn3_toggle
-from .inference_config import _OFFLOAD_TIERS, _resolve_offload
+from .inference_config import _OFFLOAD_ERROR, _OFFLOAD_TIERS
 from .._torch_devices import resolve_torch_device
 
 
@@ -198,8 +198,7 @@ class OffloadMode(Enum):
     DISK = auto()  # Offload to disk via memory-mapped files
 
 
-# Tier names used in configurations and in ``InferenceManager.configure``.
-# The accepted names live in the config layer; this maps each to its enum.
+# The tier names the config layer resolves a request to, mapped to their enum.
 _OFFLOAD_MODES = {name: OffloadMode[name.upper().replace("-", "_")] for name in _OFFLOAD_TIERS}
 
 
@@ -579,6 +578,10 @@ class AsyncCopyManager:
 class InferenceManager:
     """Manages memory-efficient model inference by automatically batching inputs.
 
+    ``InferenceManager`` is internal to the library, and ``configure`` takes the
+    offload value that :class:`MgrConfig` has resolved: ``None`` or a canonical
+    tier name. The config layer holds the rules that interpret a request.
+
     Key Features
     ------------
     1. Automatic Batch Size Estimation: Estimates safe batch sizes from a
@@ -608,10 +611,6 @@ class InferenceManager:
       where a pinned buffer cannot be paged.
     - ``"disk"``: Offload to memory-mapped files. Lowest memory footprint, useful
       for very large outputs that exceed both GPU and CPU memory.
-
-    On a CPU execution device ``"cpu-nopin"`` raises :class:`ValueError`,
-    ``"disk"`` keeps its disk behaviour, and every other non-``None`` value
-    behaves as ``None`` with one :class:`DeprecationWarning`.
 
     Parameters
     ----------
@@ -669,7 +668,8 @@ class InferenceManager:
             Memory budget for auto-batching in MB.
 
         offload : Optional[Literal["cpu", "cpu-nopin", "disk"]], default=None
-            Storage tier for output tensors during inference:
+            Resolved storage tier for output tensors during inference: ``None``
+            or one of the canonical tier names that :class:`MgrConfig` stores.
 
             - ``None``: No offloading. The output stays on the execution device.
             - ``"cpu"``: Offload to CPU memory. Uses pinned memory for outputs up
@@ -679,9 +679,7 @@ class InferenceManager:
             - ``"disk"``: Offload to a file-backed memory mapping. Requires
               ``disk_offload_dir``.
 
-            On a CPU execution device ``"cpu-nopin"`` raises :class:`ValueError`,
-            ``"disk"`` keeps its disk behaviour, and every other non-``None``
-            value behaves as ``None`` with one :class:`DeprecationWarning`.
+            Any other value raises :class:`ValueError`.
 
         device : Optional[str or torch.device], default=None
             Device to use for computation. If None, defaults to CUDA if available,
@@ -753,7 +751,8 @@ class InferenceManager:
         self.use_async = bool(use_async)
         self.async_depth = max(1, int(async_depth))
 
-        # The offload request is judged against the execution device.
+        # Computation and the on-device output target this device. The two CPU
+        # tiers put their output in host memory, pinned or not.
         self.exe_device = resolve_torch_device(device)
 
         self.offload_mode = self._normalize_offload(offload)
@@ -767,14 +766,17 @@ class InferenceManager:
         self._is_configured = True
 
     def _normalize_offload(self, offload: Any) -> Optional[OffloadMode]:
-        """Map an offload request to ``None`` or an ``OffloadMode``.
+        """Map a resolved offload value to ``None`` or an ``OffloadMode``.
 
-        The rules that decide the value live in
-        :func:`tabicl._model.inference_config._resolve_offload`; this method
-        turns the resolved tier name into the enum the manager stores.
+        ``offload`` is ``None`` or a canonical tier name, which is the form
+        :class:`MgrConfig` stores. Any other value raises :class:`ValueError`
+        with the accepted set.
         """
-        tier = _resolve_offload(offload, self.exe_device)
-        return None if tier is None else _OFFLOAD_MODES[tier]
+        if offload is None:
+            return None
+        if isinstance(offload, str) and offload in _OFFLOAD_MODES:
+            return _OFFLOAD_MODES[offload]
+        raise ValueError(_OFFLOAD_ERROR.format(value=offload))
 
     def _is_tensor_on_exe_device(self, tensor: Tensor) -> bool:
         """Return whether the tensor is already on the configured execution device."""

@@ -71,8 +71,8 @@ _OFFLOAD_TIERS = ("cpu", "cpu-nopin", "disk")
 def _warn_deprecation(message):
     """Report a deprecation notice at the first frame outside ``tabicl``.
 
-    Calls reach the warning through ``MgrConfig`` or ``InferenceManager.configure``,
-    so the number of library frames above it varies.
+    The notice is raised from inside a ``MgrConfig`` validation, so the number
+    of library frames between the warning and the caller varies.
     """
     stacklevel = 2
     frame = sys._getframe(1)

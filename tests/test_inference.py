@@ -20,7 +20,7 @@ from tabicl._model.inference import (
     MemoryEstimator,
     devices_match,
 )
-from tabicl._model.inference_config import InferenceConfig
+from tabicl._model.inference_config import InferenceConfig, MgrConfig
 
 
 @pytest.mark.parametrize(
@@ -294,5 +294,4 @@ def test_offload_defaults_to_none_and_deprecates_auto():
     mgr.configure(device="cpu", use_amp=False, use_fa3=False, use_async=False)
     assert mgr.offload_mode is None
     with pytest.warns(DeprecationWarning, match="offload='auto' is deprecated"):
-        mgr.configure(device="cuda", offload="auto")
-    assert mgr.offload_mode is None
+        assert MgrConfig(device="cuda", offload="auto").offload is None
