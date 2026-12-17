@@ -67,9 +67,7 @@ def _force_multiple_batches(monkeypatch, mgr: InferenceManager) -> None:
         ("cpu", OffloadMode.CPU),
         ("cpu-nopin", OffloadMode.CPU_NOPIN),
         ("CPU-NOPIN", OffloadMode.CPU_NOPIN),
-        (OffloadMode.CPU_NOPIN, OffloadMode.CPU_NOPIN),
         (" disk ", OffloadMode.DISK),
-        (OffloadMode.CPU, OffloadMode.CPU),
     ],
 )
 def test_offload_accepts_none_and_the_accelerator_tiers(value, expected, tmp_path):
@@ -82,6 +80,13 @@ def test_offload_accepts_none_and_the_accelerator_tiers(value, expected, tmp_pat
 def test_offload_rejects_every_other_value_with_the_accepted_set(value):
     with pytest.raises(ValueError, match=ERROR_RE):
         _manager(offload=value)
+
+
+@pytest.mark.parametrize("mode", [OffloadMode.CPU, OffloadMode.CPU_NOPIN, OffloadMode.DISK])
+def test_offload_rejects_the_internal_enum(mode, tmp_path):
+    """The accepted values are the ones a user can write; the enum stays internal."""
+    with pytest.raises(ValueError, match=ERROR_RE):
+        _manager(device="cuda", offload=mode, disk_offload_dir=str(tmp_path))
 
 
 @pytest.mark.parametrize("value", [1, "pcie"])

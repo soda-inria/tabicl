@@ -201,7 +201,6 @@ class OffloadMode(Enum):
 # Tier names used in configurations and in ``InferenceManager.configure``.
 # The accepted names live in the config layer; this maps each to its enum.
 _OFFLOAD_MODES = {name: OffloadMode[name.upper().replace("-", "_")] for name in _OFFLOAD_TIERS}
-_OFFLOAD_MODE_NAMES = {mode: name for name, mode in _OFFLOAD_MODES.items()}
 
 
 class PinnedBufferPool:
@@ -645,7 +644,7 @@ class InferenceManager:
     def configure(
         self,
         memory_budget_mb: float = 1024.0,
-        offload: Optional[Union[Literal["cpu", "cpu-nopin", "disk"], OffloadMode]] = None,
+        offload: Optional[Literal["cpu", "cpu-nopin", "disk"]] = None,
         device: Optional[Union[str, torch.device]] = None,
         use_amp: bool = True,
         use_fa3: bool = True,
@@ -669,7 +668,7 @@ class InferenceManager:
         memory_budget_mb : float, default=1024.0
             Memory budget for auto-batching in MB.
 
-        offload : Optional[Union[Literal["cpu", "cpu-nopin", "disk"], OffloadMode]], default=None
+        offload : Optional[Literal["cpu", "cpu-nopin", "disk"]], default=None
             Storage tier for output tensors during inference:
 
             - ``None``: No offloading. The output stays on the execution device.
@@ -771,12 +770,9 @@ class InferenceManager:
         """Map an offload request to ``None`` or an ``OffloadMode``.
 
         The rules that decide the value live in
-        :func:`tabicl._model.inference_config._resolve_offload`; this method only
-        turns an ``OffloadMode`` into its tier name and the resolved name back
-        into the enum.
+        :func:`tabicl._model.inference_config._resolve_offload`; this method
+        turns the resolved tier name into the enum the manager stores.
         """
-        if isinstance(offload, OffloadMode):
-            offload = _OFFLOAD_MODE_NAMES[offload]
         tier = _resolve_offload(offload, self.exe_device)
         return None if tier is None else _OFFLOAD_MODES[tier]
 
