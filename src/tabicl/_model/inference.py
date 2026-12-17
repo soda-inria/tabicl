@@ -20,7 +20,7 @@ from tqdm.auto import tqdm
 import torch
 from torch import Tensor
 
-from .kv_cache import KVCache
+from .kv_cache import KVCache, KVCacheBatchWriter
 from .attention import flash_attn3_toggle
 from ._cgroup_memory import _cgroup_memory_headroom
 from .._torch_devices import device_uses_unified_host_memory, resolve_torch_device
@@ -1493,21 +1493,6 @@ class InferenceManager:
                 for batch_dict, indices in batch_iterator:
                     out = self._run_forward(forward_fn, batch_dict)
 
-                    # Accumulate store-mode caches back into the original inputs.
-                    # Each batch received a fresh empty KVCache and forward_fn fills
-                    # it in-place (e.g., forward_with_cache stores K/V projections
-                    # into the cache object it receives).  After the batch completes,
-                    # we copy those per-batch entries into the pre-allocated cache.
-                    for cache_key in store_cache_keys:
-                        batch_cache = batch_dict[cache_key]
-                        if batch_cache.is_populated():
-                            original_cache = inputs[cache_key]
-                            if not original_cache.is_populated():
-                                # First populated batch: use its shapes as a template to
-                                # pre-allocate zero tensors with the full batch dimensions.
-                                original_cache.preallocate(batch_cache, tuple(batch_dims), device=self.exe_device)
-                            original_cache[indices] = batch_cache
-
                     if mode == OffloadMode.GPU:
                         outputs[indices] = out
                     else:
@@ -1658,20 +1643,23 @@ class InferenceManager:
                 dim_slices.append(slice(start, end))
             slices.append(dim_slices)
 
+        # Caches that are empty before the first batch are in store_cache mode
+        store_cache_keys = {name for name, v in inputs.items() if isinstance(v, KVCache) and not v.is_populated()}
+
         for slice_tuple in itertools.product(*slices):
             batch_dict: Dict[str, Any] = {}
             for name, value in inputs.items():
                 if isinstance(value, torch.Tensor):
                     batch_dict[name] = self._to_exe_device(value[slice_tuple])
                 elif isinstance(value, KVCache):
-                    if value.is_populated():
+                    if name in store_cache_keys:
+                        # store_cache mode: forward_fn writes the entries of this
+                        # batch directly into the cache of the whole forward pass
+                        batch_dict[name] = KVCacheBatchWriter(value, slice_tuple, tuple(batch_dims))
+                    else:
                         # use_cache mode: slice the populated cache along batch dims
                         # and move to execution device
                         batch_dict[name] = value[slice_tuple].to(self.exe_device)
-                    else:
-                        # store_cache mode: give each batch a fresh empty cache and
-                        # forward_fn will populate it in-place
-                        batch_dict[name] = KVCache()
                 else:
                     batch_dict[name] = value
             yield batch_dict, slice_tuple
