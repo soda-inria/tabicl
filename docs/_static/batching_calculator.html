@@ -1,0 +1,204 @@
+<!-- Calculator embedded in tutorials/memory_usage.py. Its estimate repeats
+     estimated_memory_gb from that tutorial: change both together. -->
+<div class="tbc" id="tbc">
+<style>
+.tbc {
+  --tbc-held: #7f77dd;
+  --tbc-batch: #1d9e75;
+  --tbc-fixed: #8a8f98;
+  margin: 1.5rem 0;
+  font-size: 0.875rem;
+}
+.tbc p { margin: 1.1rem 0 0.4rem; }
+.tbc-muted { color: var(--pst-color-text-muted); font-size: 0.8125rem; }
+.tbc-slider { display: flex; align-items: center; gap: 12px; margin-bottom: 6px; }
+.tbc-slider label { flex: 0 0 11rem; margin: 0; }
+.tbc-slider input { flex: 1; min-width: 0; accent-color: var(--pst-color-primary); }
+.tbc-slider output { flex: 0 0 6rem; text-align: right; font-weight: 600; }
+.tbc-key { display: inline-block; width: 10px; height: 10px; margin-right: 6px; border-radius: 2px; }
+.tbc-pass {
+  display: inline-flex; gap: 4px; padding: 4px; margin: 0 8px 6px 0;
+  border: 1.5px solid var(--tbc-held); border-radius: 8px;
+}
+.tbc-pass span { width: 20px; height: 20px; border-radius: 4px; background: var(--tbc-held); opacity: 0.6; }
+.tbc-method { display: inline-block; margin-right: 14px; }
+.tbc-stage {
+  display: grid; grid-template-columns: 11rem minmax(0, 1fr) 6rem; gap: 12px;
+  align-items: center; padding: 8px 0; border-top: 1px solid var(--pst-color-border);
+}
+.tbc-track { display: flex; gap: 2px; height: 14px; }
+.tbc-track span { flex: 1; min-width: 1px; border-radius: 2px; background: var(--tbc-batch); }
+.tbc-count { text-align: right; font-weight: 600; }
+.tbc-tiles {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
+  gap: 12px; margin: 1.2rem 0 0.8rem;
+}
+.tbc-tile { padding: 10px 14px; border-radius: 8px; background: var(--pst-color-surface); }
+.tbc-tile strong { display: block; font-size: 1.5rem; }
+.tbc-bar {
+  display: flex; gap: 2px; height: 18px; overflow: hidden;
+  border-radius: 4px; background: var(--pst-color-surface);
+}
+.tbc-bar span { border-radius: 4px; }
+@media (max-width: 600px) {
+  .tbc-slider { flex-wrap: wrap; gap: 2px 12px; }
+  .tbc-slider label { flex: 1 1 auto; }
+  .tbc-slider output { flex: 0 0 auto; }
+  .tbc-slider input { flex: 0 0 100%; order: 3; }
+  .tbc-stage { grid-template-columns: 1fr auto; gap: 4px 12px; }
+  .tbc-stage > :nth-child(2) { grid-column: 1 / -1; grid-row: 2; }
+}
+</style>
+
+<div class="tbc-slider">
+  <label for="tbc-n">Training rows</label>
+  <input type="range" id="tbc-n" min="500" max="50000" step="500" value="10000">
+  <output id="tbc-n-out" for="tbc-n"></output>
+</div>
+<div class="tbc-slider">
+  <label for="tbc-t">Test rows</label>
+  <input type="range" id="tbc-t" min="100" max="10000" step="100" value="1000">
+  <output id="tbc-t-out" for="tbc-t"></output>
+</div>
+<div class="tbc-slider">
+  <label for="tbc-m">Features</label>
+  <input type="range" id="tbc-m" min="5" max="2000" step="5" value="100">
+  <output id="tbc-m-out" for="tbc-m"></output>
+</div>
+<div class="tbc-slider">
+  <label for="tbc-bs"><span class="tbc-key" style="background: var(--tbc-held)"></span><code>batch_size</code></label>
+  <input type="range" id="tbc-bs" min="1" max="8" step="1" value="8">
+  <output id="tbc-bs-out" for="tbc-bs"></output>
+</div>
+<div class="tbc-slider">
+  <label for="tbc-b"><span class="tbc-key" style="background: var(--tbc-batch)"></span><code>memory_budget_mb</code></label>
+  <input type="range" id="tbc-b" min="128" max="4096" step="64" value="1024">
+  <output id="tbc-b-out" for="tbc-b"></output>
+</div>
+
+<p><span class="tbc-key" style="background: var(--tbc-held)"></span><code>batch_size</code>
+groups the 8 tables of the ensemble into forward passes: <span id="tbc-passes-text"></span></p>
+<div id="tbc-passes"></div>
+
+<p><span class="tbc-key" style="background: var(--tbc-batch)"></span><code>memory_budget_mb</code>
+splits each stage of one forward pass into batches</p>
+<div id="tbc-stages"></div>
+
+<div class="tbc-tiles">
+  <div class="tbc-tile">
+    Estimated peak memory
+    <strong id="tbc-need"></strong>
+    <span class="tbc-muted" id="tbc-phase"></span>
+  </div>
+  <div class="tbc-tile">
+    <span class="tbc-key" style="background: var(--tbc-held)"></span><span id="tbc-held-label"></span>
+    <strong id="tbc-held"></strong>
+    <span class="tbc-muted">scales with <code>batch_size</code></span>
+  </div>
+  <div class="tbc-tile">
+    <span class="tbc-key" style="background: var(--tbc-batch)"></span>Batch being processed
+    <strong id="tbc-work"></strong>
+    <span class="tbc-muted" id="tbc-work-note"></span>
+  </div>
+</div>
+<div class="tbc-bar" id="tbc-bar" role="img"></div>
+<p class="tbc-muted"><span class="tbc-key" style="background: var(--tbc-fixed)"></span>Fixed
+part (1 GB), followed by the two parts above. The bar spans 0 to <span id="tbc-scale"></span> GB.</p>
+
+<script>
+(function () {
+  const root = document.getElementById("tbc");
+  const el = (name) => root.querySelector("#tbc-" + name);
+  const fmt = (x) => x.toLocaleString("en-US");
+
+  // TabICL's estimate of the memory of one batch, in MB:
+  // c0 * elements + c1 * length + c2 * elements * length + c3.
+  const estimator = {
+    col: [0.1456149314, 1.94081457e-5, 4.882234e-3, 142.91294659],
+    row: [-2.06831848e-5, 2.27205969e-4, 5.37117114e-3, 138.53653545],
+    icl: [-4.03932756e-2, 5.42811085e-7, 1.95312473e-2, 142.84243874],
+  };
+
+  function elementsPerBatch(c, length, budget) {
+    const perElement = c[0] + c[2] * length;
+    if (perElement <= 0) return 1;
+    const fit = Math.floor((budget - c[1] * length - c[3]) / perElement);
+    return Math.max(1, Math.min(fit, 50000));
+  }
+
+  function update() {
+    const n = +el("n").value, t = +el("t").value, m = +el("m").value;
+    const batchSize = +el("bs").value, budget = +el("b").value;
+    const rows = n + t, columns = m + 4, tables = Math.min(batchSize, 4);
+
+    el("n-out").textContent = fmt(n);
+    el("t-out").textContent = fmt(t);
+    el("m-out").textContent = fmt(m);
+    el("bs-out").textContent = batchSize + (batchSize > 4 ? " (4 used)" : "");
+    el("b-out").textContent = fmt(budget) + " MB";
+
+    // Two normalization methods with 4 tables each.
+    const passes = [];
+    for (let left = 4; left > 0; left -= tables) passes.push(Math.min(tables, left));
+    el("passes-text").textContent = 2 * passes.length + " passes of "
+      + [...new Set(passes)].join(" or ") + (tables > 1 ? " tables" : " table");
+    const method = passes
+      .map((size) => '<span class="tbc-pass">' + "<span></span>".repeat(size) + "</span>")
+      .join("");
+    el("passes").innerHTML = ('<span class="tbc-method">' + method + "</span>").repeat(2);
+
+    const stages = [
+      ["Column embedding", estimator.col, rows, tables * columns, "column"],
+      ["Row interaction", estimator.row, columns, tables * rows, "row"],
+      ["In-context learning", estimator.icl, rows, tables, "table"],
+    ];
+    el("stages").innerHTML = stages.map(([name, c, length, total, unit]) => {
+      const fit = elementsPerBatch(c, length, budget);
+      const perBatch = Math.min(fit, total);
+      const batches = Math.ceil(total / perBatch);
+      const oneElement = c[0] + c[1] * length + c[2] * length + c[3];
+      const note = fit === 1 && oneElement > budget
+        ? "one " + unit + " needs about " + fmt(Math.round(oneElement)) + " MB, more than the budget"
+        : fmt(perBatch) + " of " + fmt(total) + " " + unit + "s per batch";
+      return '<div class="tbc-stage"><div>' + name + '</div><div><div class="tbc-track">'
+        + "<span></span>".repeat(Math.min(batches, 40)) + '</div><div class="tbc-muted">'
+        + note + '</div></div><div class="tbc-count">' + fmt(batches)
+        + (batches > 1 ? " batches" : " batch") + "</div></div>";
+    }).join("");
+
+    // Same terms as estimated_memory_gb in the tutorial, in GB.
+    const embeddings = tables * rows * columns / 2e6;
+    const representations = tables * rows * 4 / 2e6;
+    const batch = 1.3 * budget / 1024;
+    const oneTable = rows / 50000;
+    const embeddingPhase = embeddings + representations + batch;
+    const iclPhase = representations + Math.max(batch, oneTable);
+    const inIcl = iclPhase > embeddingPhase;
+    const held = inIcl ? representations : embeddings + representations;
+    const work = inIcl ? Math.max(batch, oneTable) : batch;
+    const need = 1 + held + work;
+
+    el("need").textContent = need.toFixed(1) + " GB";
+    el("phase").textContent = inIcl ? "set by in-context learning" : "set by the embedding phase";
+    el("held-label").textContent = inIcl ? "Row representations" : "Embeddings and row representations";
+    el("held").textContent = held.toFixed(1) + " GB";
+    el("work").textContent = work.toFixed(1) + " GB";
+    el("work-note").innerHTML = inIcl && oneTable > batch
+      ? "one table, larger than the budget"
+      : "set by <code>memory_budget_mb</code>";
+
+    const scale = Math.max(8, Math.ceil(need / 4) * 4);
+    const part = (value, color, label) => '<span style="width: ' + (100 * value / scale).toFixed(2)
+      + "%; background: var(--tbc-" + color + ')" title="' + label + ": " + value.toFixed(1) + ' GB"></span>';
+    el("bar").innerHTML = part(1, "fixed", "Fixed part")
+      + part(held, "held", el("held-label").textContent)
+      + part(work, "batch", "Batch being processed");
+    el("bar").setAttribute("aria-label", "Estimated peak memory: " + need.toFixed(1) + " GB");
+    el("scale").textContent = scale;
+  }
+
+  root.addEventListener("input", update);
+  update();
+})();
+</script>
+</div>

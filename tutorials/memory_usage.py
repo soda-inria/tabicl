@@ -192,6 +192,14 @@ axes[0].legend(frameon=False)
 # in-context learning stage from about 45,000 rows in total, where one table
 # takes about 20 KB per row.
 #
+# The calculator below shows both levels for one table with the default 8
+# estimators. Move the sliders to see how the tables are grouped into forward
+# passes, how each stage is split into batches, and what ``estimated_memory_gb``
+# gives for these settings.
+#
+# .. raw:: html
+#    :file: ../_static/batching_calculator.html
+#
 # What a cache changes
 # ~~~~~~~~~~~~~~~~~~~~
 #
