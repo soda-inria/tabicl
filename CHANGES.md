@@ -32,6 +32,12 @@ API changes
 - new value `offload_mode="cpu-nopin"` offloads outputs to CPU memory without
   pinning, which suits unified-memory devices.
 
+- On a CPU execution device, `offload_mode="cpu"` behaves as `None` and emits a
+  `DeprecationWarning`, and the next release will raise an error there. The value
+  keeps its meaning on an accelerator. `offload_mode="cpu-nopin"` raises
+  `ValueError` on a CPU execution device, since it describes the host memory of
+  an accelerator.
+
 - `offload_mode="disk"` can now also runs on a CPU execution device It requires
   `disk_offload_dir`
 

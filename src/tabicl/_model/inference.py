@@ -18,7 +18,12 @@ from torch import Tensor
 
 from .kv_cache import KVCache
 from .attention import flash_attn3_toggle
-from .inference_config import _OFFLOAD_AUTO_WARNING, _OFFLOAD_GPU_WARNING, _warn_offload_spelling
+from .inference_config import (
+    _OFFLOAD_AUTO_WARNING,
+    _OFFLOAD_GPU_WARNING,
+    _resolve_cpu_device_offload,
+    _warn_offload_spelling,
+)
 from .._torch_devices import resolve_torch_device
 
 
@@ -196,6 +201,16 @@ class OffloadMode(Enum):
     CPU = auto()  # Offload to CPU memory
     CPU_NOPIN = auto()  # Offload to CPU memory without pinning
     DISK = auto()  # Offload to disk via memory-mapped files
+
+
+# The tier name each mode carries in a configuration and in the ``offload``
+# argument of ``InferenceManager.configure``.
+_OFFLOAD_MODES = {
+    "cpu": OffloadMode.CPU,
+    "cpu-nopin": OffloadMode.CPU_NOPIN,
+    "disk": OffloadMode.DISK,
+}
+_OFFLOAD_MODE_NAMES = {mode: name for name, mode in _OFFLOAD_MODES.items()}
 
 
 class PinnedBufferPool:
@@ -598,9 +613,14 @@ class InferenceManager:
     - ``None``: Keep output on the execution device. Fastest option if the output
       fits in device memory.
     - ``"cpu"``: Offload to CPU memory. Uses pinned memory for outputs smaller than
-      ``max_pinned_memory_mb``, otherwise uses regular (swappable) memory.
+      ``max_pinned_memory_mb``, otherwise uses regular (swappable) memory. A CPU
+      execution device already holds the output in host memory, so the value is
+      deprecated there: it behaves as ``None`` with a
+      :class:`DeprecationWarning`, and the next release raises an error on such a
+      device. The value keeps its meaning on an accelerator.
     - ``"cpu-nopin"``: Offload to CPU memory without pinning. Use on unified memory,
-      where a pinned buffer cannot be paged.
+      where a pinned buffer cannot be paged. It applies to the host memory of an
+      accelerator, so a CPU execution device raises :class:`ValueError`.
     - ``"disk"``: Offload to memory-mapped files. Lowest memory footprint, useful
       for very large outputs that exceed both GPU and CPU memory.
 
@@ -665,8 +685,14 @@ class InferenceManager:
             - ``None``: No offloading. The output stays on the execution device.
             - ``"cpu"``: Offload to CPU memory. Uses pinned memory for outputs up
               to ``max_pinned_memory_mb``, regular (swappable) memory above that.
+              A CPU execution device already holds the output in host memory, so
+              the value is deprecated there: it behaves as ``None`` with a
+              :class:`DeprecationWarning`, and the next release raises an error on
+              such a device. The value keeps its meaning on an accelerator.
             - ``"cpu-nopin"``: Offload to CPU memory without pinning. Use on unified
-              memory, where a pinned buffer cannot be paged.
+              memory, where a pinned buffer cannot be paged. It applies to the host
+              memory of an accelerator, so a CPU execution device raises
+              :class:`ValueError`.
             - ``"disk"``: Offload to a file-backed memory mapping. Requires
               ``disk_offload_dir``.
             - ``"gpu"``: Deprecated alias of ``None``. Accepted with a
@@ -677,8 +703,8 @@ class InferenceManager:
               Removed in the next release.
             - ``True``: Deprecated alias of ``"cpu-nopin"``, the boolean spelling
               that shipped in 2.2.1. ``MgrConfig`` accepts it with a
-              :class:`DeprecationWarning` and stores ``"cpu-nopin"``. Removed in
-              the next release.
+              :class:`DeprecationWarning` and stores ``"cpu-nopin"``, so a CPU
+              execution device refuses it. Removed in the next release.
             - ``False``: Deprecated alias of ``None``, the boolean spelling that
               shipped in 2.2.1. ``MgrConfig`` accepts it with a
               :class:`DeprecationWarning` and stores ``None``. Removed in the next
@@ -754,13 +780,14 @@ class InferenceManager:
         self.use_async = bool(use_async)
         self.async_depth = max(1, int(async_depth))
 
+        # Setup the execution device first: an offload request is judged
+        # against it.
+        self.exe_device = resolve_torch_device(device)
+
         self.offload_mode = self._normalize_offload(offload)
 
         if self.offload_mode == OffloadMode.DISK and self.disk_offload_dir is None:
             raise ValueError("offload='disk' requires disk_offload_dir to be set")
-
-        # Setup device
-        self.exe_device = resolve_torch_device(device)
 
         # Initialize buffer pool
         self._buffer_pool = PinnedBufferPool()
@@ -779,17 +806,19 @@ class InferenceManager:
         to ``None`` and ``True`` to ``"cpu-nopin"``. ``MgrConfig`` warns when it
         meets one and stores the resolved value, so a manager configured from a
         config receives a tier name and reports nothing.
+
+        On a CPU execution device the CPU tiers resolve as
+        :func:`_resolve_cpu_device_offload` resolves them.
         """
         if offload is None or offload is False:
             return None
 
+        tier = None
         if offload is True:
-            return OffloadMode.CPU_NOPIN
-
-        if isinstance(offload, OffloadMode):
-            return offload
-
-        if isinstance(offload, str):
+            tier = "cpu-nopin"
+        elif isinstance(offload, OffloadMode):
+            tier = _OFFLOAD_MODE_NAMES[offload]
+        elif isinstance(offload, str):
             key = offload.strip().lower()
             if key == "auto":
                 warnings.warn(_OFFLOAD_AUTO_WARNING, DeprecationWarning, stacklevel=2)
@@ -801,20 +830,19 @@ class InferenceManager:
                     stacklevel=2,
                 )
                 return None
-            by_name = {
-                "cpu": OffloadMode.CPU,
-                "cpu-nopin": OffloadMode.CPU_NOPIN,
-                "disk": OffloadMode.DISK,
-            }
-            if key in by_name:
+            if key in _OFFLOAD_MODES:
                 if key != offload:
                     _warn_offload_spelling(offload, key)
-                return by_name[key]
+                tier = key
 
-        raise ValueError(
-            f"offload must be one of None, 'cpu', 'cpu-nopin' or 'disk' "
-            f"(default None: no offloading); got {offload!r}"
-        )
+        if tier is None:
+            raise ValueError(
+                f"offload must be one of None, 'cpu', 'cpu-nopin' or 'disk' "
+                f"(default None: no offloading); got {offload!r}"
+            )
+
+        tier = _resolve_cpu_device_offload(tier, self.exe_device)
+        return None if tier is None else _OFFLOAD_MODES[tier]
 
     def _is_tensor_on_exe_device(self, tensor: Tensor) -> bool:
         """Return whether the tensor is already on the configured execution device."""

@@ -20,16 +20,28 @@ ERROR_RE = (
 
 OFFLOAD_AUTO_RE = r"offload='auto' is deprecated and behaves exactly as None"
 
+OFFLOAD_CPU_DEVICE_RE = (
+    r"offload='cpu' behaves exactly as None on a CPU execution device"
+)
+OFFLOAD_CPU_NOPIN_RE = (
+    r"offload='cpu-nopin' stores the output in host memory without pinning, which "
+    r"applies to the host memory of an accelerator"
+)
 
-def _manager(**kwargs) -> InferenceManager:
-    """A CPU-bound manager; the offload tier is the only variable under test.
+
+def _manager(device: str = "cpu", **kwargs) -> InferenceManager:
+    """A manager bound to ``device``; the offload tier is the other variable under test.
+
+    A CPU manager is enough for anything that does not run inference. A
+    ``cuda`` manager resolves the tier names without allocating, since the
+    tiers describe an accelerator's outputs.
 
     Pinned memory is off by default because a pinned allocation needs a CUDA
     driver; the pinned-vs-regular choice has its own test.
     """
     kwargs.setdefault("max_pinned_memory_mb", 0.0)
     mgr = InferenceManager(enc_name="tf_col", out_dim=4)
-    mgr.configure(device="cpu", use_amp=False, use_fa3=False, use_async=False, **kwargs)
+    mgr.configure(device=device, use_amp=False, use_fa3=False, use_async=False, **kwargs)
     return mgr
 
 
@@ -62,8 +74,10 @@ def _force_multiple_batches(monkeypatch, mgr: InferenceManager) -> None:
         (OffloadMode.CPU, OffloadMode.CPU),
     ],
 )
-def test_offload_accepts_none_and_the_tiers(value, expected, tmp_path):
-    assert _manager(offload=value, disk_offload_dir=str(tmp_path)).offload_mode is expected
+def test_offload_accepts_none_and_the_accelerator_tiers(value, expected, tmp_path):
+    """Every tier name keeps its meaning when the execution device is an accelerator."""
+    mgr = _manager(device="cuda", offload=value, disk_offload_dir=str(tmp_path))
+    assert mgr.offload_mode is expected
 
 
 @pytest.mark.parametrize("value", ["true", "false", "", "   ", "pcie", 1, 1.5])
@@ -95,23 +109,68 @@ def test_auto_alias_is_accepted_and_warns(value):
         assert MgrConfig(offload=value).offload is None
 
 
-def test_config_layer_accepts_the_tier_names():
+def test_config_layer_accepts_the_accelerator_tier_names():
     assert MgrConfig(offload=None).offload is None
     for name in ("cpu", "cpu-nopin", "disk"):
-        assert MgrConfig(offload=name).offload == name
+        assert MgrConfig(device="cuda", offload=name).offload == name
 
 
 def test_config_layer_stores_the_canonical_tier_name():
     """A tier name given in another case or with spaces is stored in its standard spelling."""
-    assert MgrConfig(offload=" DISK ").offload == "disk"
-    assert MgrConfig(offload="CPU").offload == "cpu"
-    assert MgrConfig(offload="CPU-NOPIN").offload == "cpu-nopin"
+    assert MgrConfig(device="cuda", offload=" DISK ").offload == "disk"
+    assert MgrConfig(device="cuda", offload="CPU").offload == "cpu"
+    assert MgrConfig(device="cuda", offload="CPU-NOPIN").offload == "cpu-nopin"
+
+
+# ---------------------------------------------------------------------------
+# The CPU execution device: the output is in host memory already
+# ---------------------------------------------------------------------------
+
+
+def test_cpu_tier_resolves_to_none_on_a_cpu_device_with_one_warning():
+    """A CPU execution device holds the output in host memory already."""
+    mgr = InferenceManager(enc_name="tf_col", out_dim=4)
+    with pytest.warns(DeprecationWarning, match=OFFLOAD_CPU_DEVICE_RE) as records:
+        mgr.configure(device="cpu", use_amp=False, use_fa3=False, use_async=False, offload="cpu")
+    assert len(records) == 1
+    assert mgr.offload_mode is None
+
+
+def test_cpu_nopin_is_refused_on_a_cpu_device():
+    """The unpinned host tier describes the host memory of an accelerator."""
+    mgr = InferenceManager(enc_name="tf_col", out_dim=4)
+    with pytest.raises(ValueError, match=OFFLOAD_CPU_NOPIN_RE):
+        mgr.configure(
+            device="cpu", use_amp=False, use_fa3=False, use_async=False, offload="cpu-nopin"
+        )
+
+
+@pytest.mark.parametrize("value", [None, "disk"])
+def test_none_and_disk_stay_silent_on_a_cpu_device(value, tmp_path, recwarn):
+    """The tiers a CPU execution device does keep are silent."""
+    _manager(offload=value, disk_offload_dir=str(tmp_path))
+    assert not [w for w in recwarn if issubclass(w.category, DeprecationWarning)]
+
+
+def test_config_layer_resolves_the_tiers_against_its_stored_device():
+    """The device key decides, whatever order the keys arrive in."""
+    with pytest.warns(DeprecationWarning, match=OFFLOAD_CPU_DEVICE_RE):
+        assert MgrConfig(device="cpu", offload="cpu").offload is None
+    with pytest.raises(ValueError, match=OFFLOAD_CPU_NOPIN_RE):
+        MgrConfig(offload="cpu-nopin", device="cpu")
+    for name in ("cpu", "cpu-nopin"):
+        assert MgrConfig(offload=name, device="cuda").offload == name
 
 
 @pytest.mark.parametrize("max_pinned, expected_pinned", [(32768.0, True), (0.0, False)])
 def test_cpu_tier_picks_pinned_memory_by_output_size(monkeypatch, max_pinned, expected_pinned):
-    """Pinned memory is the CPU tier's own choice; only its threshold decides it."""
-    mgr = _manager(offload="cpu", max_pinned_memory_mb=max_pinned)
+    """Pinned memory is the CPU tier's own choice; only its threshold decides it.
+
+    The tier offloads an accelerator's outputs, so a CPU-bound manager cannot
+    request it and the resolved mode is set directly.
+    """
+    mgr = _manager(max_pinned_memory_mb=max_pinned)
+    mgr.offload_mode = OffloadMode.CPU
     _force_multiple_batches(monkeypatch, mgr)
     real_empty = torch.empty
     seen = {}
@@ -129,7 +188,11 @@ def test_cpu_tier_picks_pinned_memory_by_output_size(monkeypatch, max_pinned, ex
 
 
 def test_cpu_nopin_never_pins_and_says_nothing_about_it(monkeypatch, capsys):
-    """A cpu-nopin output is never pinned, and the budget-rollover line stays silent."""
+    """A cpu-nopin output is never pinned, and the budget-rollover line stays silent.
+
+    A CPU-bound manager cannot request the tier, so the resolved mode is set
+    directly; the allocation rule is the subject of the test.
+    """
     real_empty = torch.empty
     seen = {}
 
@@ -138,7 +201,8 @@ def test_cpu_nopin_never_pins_and_says_nothing_about_it(monkeypatch, capsys):
         kwargs["pin_memory"] = False  # a pinned allocation needs a CUDA driver
         return real_empty(*args, **kwargs)
 
-    mgr = _manager(offload="cpu-nopin", max_pinned_memory_mb=32768.0, verbose=True)
+    mgr = _manager(max_pinned_memory_mb=32768.0, verbose=True)
+    mgr.offload_mode = OffloadMode.CPU_NOPIN
     _force_multiple_batches(monkeypatch, mgr)
     monkeypatch.setattr(inference.torch, "empty", _spy)
     out = mgr(_forward, _inputs())
