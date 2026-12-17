@@ -79,11 +79,16 @@ def test_cache_concat_empties_its_inputs():
     """
     torch.manual_seed(0)
     key, value = torch.randn(2, 1, 8, 20, 64)
-    cache = TabICLCache(icl_cache=KVCache(kv={0: KVCacheEntry(key=key, value=value)}))
+    cache = TabICLCache(
+        col_cache=KVCache(kv={0: KVCacheEntry(key=key, value=value)}),
+        icl_cache=KVCache(kv={0: KVCacheEntry(key=key, value=value)}),
+    )
 
     merged = TabICLCache.concat([cache])
 
+    assert torch.equal(merged.col_cache.kv[0].key, key)
     assert torch.equal(merged.icl_cache.kv[0].key, key)
+    assert cache.col_cache.kv == {}
     assert cache.icl_cache.kv == {}
 
 
