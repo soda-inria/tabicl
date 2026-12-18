@@ -5,7 +5,7 @@ import copy
 import pickle
 import warnings
 from pathlib import Path
-from typing import Optional
+from typing import Optional, NoReturn
 from collections import OrderedDict
 
 import numpy as np
@@ -36,6 +36,28 @@ def _check_version_compatibility(metadata: dict) -> None:
                 UserWarning,
                 stacklevel=3,
             )
+
+
+def _is_torch_oom(exc: BaseException) -> bool:
+    """Return True when ``exc`` reports an accelerator out-of-memory failure.
+
+    Recent torch releases raise :class:`torch.OutOfMemoryError` while older ones
+    raise a plain :class:`RuntimeError` carrying "out of memory" in its text, so
+    the type check and the text check are both needed. Every other
+    :class:`RuntimeError` is a shape, dtype or device mismatch and must keep its
+    own message.
+    """
+    oom_types = tuple(
+        oom_type
+        for oom_type in (
+            getattr(torch, "OutOfMemoryError", None),
+            getattr(getattr(torch, "cuda", None), "OutOfMemoryError", None),
+        )
+        if oom_type is not None
+    )
+    if oom_types and isinstance(exc, oom_types):
+        return True
+    return "out of memory" in str(exc).lower()
 
 
 class TabICLBaseEstimator(BaseEstimator):
@@ -187,6 +209,55 @@ class TabICLBaseEstimator(BaseEstimator):
             self.inference_config_.update_from_dict(init_config)
         else:
             self.inference_config_ = self.inference_config
+
+    def _resolved_offload_mode(self) -> Optional[str]:
+        """Return the offload tier inference will use, or None for no offloading.
+
+        ``offload_mode`` accepts deprecated spellings that resolve to ``None``,
+        so the tier that matters is the one held by the inference configuration
+        built at fit time. The raw attribute is the fallback for an estimator
+        that has no configuration yet.
+        """
+        config = getattr(self, "inference_config_", None)
+        if config is None:
+            return self.offload_mode
+        return getattr(config.COL_CONFIG, "offload", None)
+
+    def _raise_actionable_oom(self, exc: RuntimeError) -> NoReturn:
+        """Re-raise a torch out-of-memory failure with the remedies in reach.
+
+        Called from the batched forward loops, around the model call, because
+        the suggested parameters are estimator settings. The message names only
+        the remedies the current configuration leaves open, and keeps the torch
+        error as ``__cause__`` so the original allocation failure stays visible.
+        The raised type is ``RuntimeError``, which is what callers already catch.
+        """
+        remedies = []
+        if self.batch_size != 1:
+            remedies.append("Pass batch_size=1 to process one ensemble member per forward pass.")
+
+        offload_tier = self._resolved_offload_mode()
+        if offload_tier is None:
+            remedies.append('Pass offload_mode="cpu" to keep inference outputs in host memory.')
+        if offload_tier in (None, "cpu") and self.device_.type != "cpu":
+            remedies.append(
+                "On a device with integrated or unified memory, such as Apple silicon, pass "
+                'offload_mode="cpu-nopin" instead: pinned host memory cannot be paged there.'
+            )
+
+        if remedies:
+            remedies.append(
+                "If the error persists, free accelerator memory or use a device with more memory."
+            )
+        else:
+            remedies.append(
+                "Inference already uses the smallest batch and the requested offload tier, and the "
+                "free accelerator memory still ran out. Free accelerator memory or use a device "
+                "with more memory."
+            )
+
+        paragraphs = ["TabICL ran out of accelerator memory during inference.", *remedies]
+        raise RuntimeError("\n\n".join(paragraphs)) from exc
 
     def _move_cache_to_device(self) -> None:
         """Move KV cache to the current device, auto-upcasting if needed.
