@@ -379,21 +379,12 @@ class InferenceConfig:
     Attributes
     ----------
     ROW_CHUNK_SIZE : Optional[int], default=None
-        If set, the column-wise embedding and the row-wise interaction are run
-        on at most this many rows at a time. The column embeddings of shape
-        (B, T, H+C, E) are by far the largest intermediate tensor; chunking
-        only ever materializes them for ``ROW_CHUNK_SIZE`` rows, and keeps the
-        much smaller row representations (B, T, C*E) for the whole table. As
-        without chunking, those are stored in the tier that ``offload`` of
-        ``ROW_CONFIG`` names, while ``offload`` of ``COL_CONFIG`` is not used:
-        the column embeddings of a chunk stay on the execution device. Before
-        the first chunk, the inducing points of the column-wise set transformer
-        attend to all training rows in one pass. Its memory is limited by
-        ``memory_budget_mb`` of ``COL_CONFIG``, as without chunking.
-        Predictions are unchanged up to floating-point noise. Chunking is
-        skipped when ``embed_with_test=True`` and for classification with more
-        classes than the model supports, as neither can embed rows
-        independently. If None, all rows are processed at once.
+        If set, the column-wise embedding and the row-wise interaction run on
+        this many rows at a time, which lowers peak memory on large tables.
+        Predictions are the same up to rounding. ``offload`` of ``COL_CONFIG``
+        is then not used. Rows are not chunked with ``embed_with_test=True``
+        or with more classes than the model supports. If None, all rows are
+        processed at once.
     """
 
     COL_CONFIG: MgrConfig = None

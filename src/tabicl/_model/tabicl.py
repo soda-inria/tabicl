@@ -369,39 +369,28 @@ class TabICL(nn.Module):
     ) -> Tensor:
         """Column-wise embedding -> row-wise interaction, a chunk of rows at a time.
 
-        Once the inducing points of the column-wise set transformer have attended
-        to the training rows, every row is embedded independently of all others.
-        So if ``col_cache`` is not populated yet, it is first filled from the
-        training rows without gathering any output. The column embeddings of
-        shape (B, T, H+C, E) then only ever exist for ``row_chunk_size`` rows,
-        and only the row representations (B, T, C*E) are kept for all rows. As
-        in the unchunked forward pass, those are stored in the tier that
-        ``offload`` of ``ROW_CONFIG`` names. ``offload`` of ``COL_CONFIG`` is
-        not used, as the column embeddings of a chunk stay on the execution
-        device.
+        The column embeddings of shape (B, T, H+C, E) then only exist for
+        ``row_chunk_size`` rows. If ``col_cache`` is empty, it is first filled
+        from the training rows.
 
         Parameters
         ----------
         X : Tensor
-            Input tensor of shape (B, T, H). If ``y_train`` is given, the first
-            ``y_train.shape[1]`` rows are the training rows.
+            Input tensor of shape (B, T, H), training rows first.
 
         col_cache : KVCache
-            Cache of the column-wise embedding. If empty, it is populated from the
-            training rows of ``X``, which requires ``y_train``.
+            Cache of the column-wise embedding. Filling it requires ``y_train``.
 
         row_chunk_size : int
             Maximum number of rows embedded at once.
 
         y_train : Optional[Tensor], default=None
-            Training labels of shape (B, train_size) for the leading rows of ``X``.
-            None if ``X`` contains only test rows, e.g. when using a stored cache.
+            Training labels of shape (B, train_size). None if ``X`` contains
+            only test rows.
 
         feature_shuffles : Optional[List[List[int]]], default=None
-            Feature shuffle patterns of the tables in ``X``, see ``forward``. Only
-            used to skip redundant column-wise embedding when feature grouping is
-            disabled. ``col_cache`` must then be empty, as only the first table
-            is embedded.
+            Feature shuffle patterns of the tables in ``X``, see ``forward``.
+            Only with an empty ``col_cache``.
 
         inference_config : Optional[InferenceConfig], default=None
             Inference configuration.
@@ -416,8 +405,7 @@ class TabICL(nn.Module):
 
         T = X.shape[1]
         if feature_shuffles is not None and not self.col_embedder.feature_group:
-            # Column-wise embeddings are computed for the first table only and
-            # permuted for the others, as in ColEmbedding._inference_forward
+            # The columns of the first table are embedded and permuted for the others
             X = X[:1]
             y_train = y_train[:1] if y_train is not None else None
         else:
@@ -437,14 +425,13 @@ class TabICL(nn.Module):
             )
 
         # The outputs of a chunk stay on the execution device. Only the
-        # representations of all rows, allocated once, go to the storage tier of
-        # ROW_CONFIG.
+        # representations of all rows go to the storage tier of ROW_CONFIG.
         col_chunk_config = MgrConfig(**inference_config.COL_CONFIG).update({"offload": None})
         row_chunk_config = MgrConfig(**inference_config.ROW_CONFIG).update({"offload": None})
         representations = None
         for start in range(0, T, row_chunk_size):
             end = min(start + row_chunk_size, T)
-            # Training rows in the chunk get their label embedding, as in the unchunked forward pass
+            # Labels of the training rows in the chunk
             y_chunk = y_train[:, start : min(end, n_labeled)] if start < n_labeled else None
             embeddings = self.col_embedder.forward_with_cache(
                 X[:, start:end],
@@ -470,10 +457,10 @@ class TabICL(nn.Module):
         return representations
 
     def _can_chunk_rows(self, y_train: Tensor, embed_with_test: bool = False) -> bool:
-        """Whether the column-wise embedding is row-separable for this input.
+        """Whether the rows of this input can be embedded independently of each other.
 
-        It is not when the inducing points also attend to test rows, or when
-        mixed-radix ensembling runs the column-wise embedding once per digit.
+        They cannot when the inducing points also attend to test rows, or with
+        more classes than ``max_classes``.
         """
         if embed_with_test:
             return False

@@ -778,11 +778,9 @@ class ColEmbedding(nn.Module):
             Position to split the input into training and test data.
 
         y_train : Optional[Tensor], default=None
-            Target values of shape (..., n_labeled) for the leading ``n_labeled``
+            Target values of shape (..., n_labeled) for the first ``n_labeled``
             rows of ``features``. Required when store_cache=True and
-            target_aware=True. With use_cache=True, it is only needed when
-            ``features`` starts with training rows, e.g. when embedding the
-            table in row chunks.
+            target_aware=True.
 
         use_cache : bool, default=False
             Whether to use cached values to avoid redundant computation.
@@ -805,8 +803,8 @@ class ColEmbedding(nn.Module):
             if store_cache:
                 assert y_train is not None, "y_train must be provided when target_aware=True and store_cache=True."
 
-            # Test rows never get a label embedding: the training labels only reach
-            # them through the cached K/V projections from the store_cache pass.
+            # Only labeled rows get a label embedding. The other rows see the
+            # labels through the cached K/V projections.
             if y_train is not None:
                 if self.max_classes > 0:
                     y_emb = self.y_encoder(y_train.float())
@@ -849,10 +847,9 @@ class ColEmbedding(nn.Module):
             Cache object for storing/retrieving ISAB K/V projections.
 
         y_train : Optional[Tensor], default=None
-            Target values for the leading training rows of ``X``, of shape
-            (B, n_labeled). Required when store_cache=True, where all training
-            rows must be labeled. With use_cache=True, only needed when ``X``
-            starts with training rows (e.g. a row chunk of the full table).
+            Target values of shape (B, n_labeled) for the first ``n_labeled``
+            rows of ``X``. Required when store_cache=True, where these are the
+            training rows.
 
         use_cache : bool, default=False
             Whether to use cached values to avoid redundant computation.
