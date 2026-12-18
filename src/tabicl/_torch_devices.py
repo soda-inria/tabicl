@@ -105,37 +105,3 @@ def resolve_torch_device(device: Optional[Union[str, torch.device]] = None) -> t
             stacklevel=2,
         )
     return resolved
-
-
-def device_uses_unified_host_memory(device: Union[str, torch.device]) -> bool:
-    """Return whether device memory is, or may be, host RAM.
-
-    True for MPS and integrated GPUs, false for CPU and discrete GPUs. Other backends
-    are classified by the integrated-GPU flag of their device properties. A device that
-    cannot be classified counts as sharing host RAM, with a warning when its properties
-    have no such flag (like XPU before torch 2.13).
-    """
-    device = torch.device(device)
-    if device.type == "mps":
-        return True
-    if device.type == "cpu":
-        return False
-
-    try:
-        props = getattr(torch, device.type).get_device_properties(device)
-    except Exception:  # backend not available, or without device properties
-        return True
-
-    # CUDA names the flag ``is_integrated``, XPU ``is_integrated_gpu``
-    for name in ("is_integrated", "is_integrated_gpu", "integrated"):
-        if hasattr(props, name):
-            return bool(getattr(props, name))
-
-    warnings.warn(
-        f"Cannot tell whether {device} shares memory with the host: its device properties "
-        "have no integrated-GPU flag. Batch sizes are limited by both device and host "
-        'memory, and outputs are only offloaded to CPU memory when `offload="cpu"` is set.',
-        RuntimeWarning,
-        stacklevel=2,
-    )
-    return True

@@ -62,6 +62,25 @@ def test_serialization(device):
     assert hasattr(clf, "model_kv_cache_")
 
 
+def test_offload_mode_defaults_to_none_and_deprecates_auto():
+    """The estimators request no offloading by default; ``auto`` warns and means None."""
+    from tabicl._model.inference_config import MgrConfig
+
+    assert TabICLClassifier().offload_mode is None
+    assert TabICLRegressor().offload_mode is None
+    with pytest.warns(DeprecationWarning, match="offload='auto' is deprecated"):
+        config = MgrConfig(device="cuda", offload="auto")
+    assert config.offload is None
+
+
+def test_row_chunk_size_from_inference_config_dict():
+    """``ROW_CHUNK_SIZE`` in the ``inference_config`` dict of an estimator reaches its inference configuration."""
+    X, y = make_classification(n_samples=20, n_features=5, random_state=0)
+    clf = TabICLClassifier(n_estimators=2, inference_config={"ROW_CHUNK_SIZE": 7}, **model_path("classifier"))
+    clf.fit(X, y)
+    assert clf.inference_config_.ROW_CHUNK_SIZE == 7
+
+
 def test_all_nan_column():
     """An all-NaN feature column must not break fit or predict_proba (gh-147)."""
     X, y = make_classification(n_samples=50, n_features=5, random_state=42)
