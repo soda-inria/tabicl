@@ -860,10 +860,15 @@ class InferenceManager:
                 1, seq_len, self.enc_name, include_inputs, in_dim
             )
             if smallest_mem > budget_mb:
+                # A whole-megabyte budget above the one-element estimate silences the warning,
+                # and rounding up keeps that true for a budget set to the printed number.
+                remedy_mb = math.ceil(smallest_mem)
                 warnings.warn(
                     f"Batch memory budget for '{self.enc_name}' is {budget_mb:.0f}MB, but one "
-                    f"element with seq_len={seq_len} needs an estimated {smallest_mem:.0f}MB: the "
-                    f"real footprint will exceed the target budget and inference may run out of memory.",
+                    f"element with seq_len={seq_len} needs an estimated {smallest_mem:.0f}MB, so "
+                    f"the real footprint will exceed the target budget and inference may run out of "
+                    f"memory. Set memory_budget_mb to a value greater than {remedy_mb} to silence "
+                    f"this warning.",
                     RuntimeWarning,
                     stacklevel=2,
                 )
