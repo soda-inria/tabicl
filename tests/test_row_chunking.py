@@ -59,12 +59,12 @@ def _make_data(B: int = 2, num_classes: int = 3, seed: int = 0):
 
 
 def _config(device: str, row_chunk_size=None) -> InferenceConfig:
-    mgr = {"device": device, "use_amp": False, "use_fa3": False, "offload": "gpu"}
+    mgr = {"device": device, "use_amp": False, "use_fa3": False}
     return InferenceConfig(COL_CONFIG=dict(mgr), ROW_CONFIG=dict(mgr), ICL_CONFIG=dict(mgr), ROW_CHUNK_SIZE=row_chunk_size)
 
 
 def _force_multi_batch(model: TabICL, monkeypatch) -> None:
-    """Make the inference managers split every input on accelerators."""
+    """Make the inference managers split every input."""
     for mgr in (model.col_embedder.inference_mgr, model.row_interactor.inference_mgr):
         monkeypatch.setattr(
             mgr,
@@ -332,8 +332,8 @@ def test_row_chunk_size_validation():
 
 def test_estimator_passes_row_chunk_size_through():
     """``ROW_CHUNK_SIZE`` given in the estimator's inference_config dict is not dropped."""
-    clf = TabICLClassifier(inference_config={"ROW_CHUNK_SIZE": 64, "ICL_CONFIG": {"safety_factor": 0.5}})
+    clf = TabICLClassifier(inference_config={"ROW_CHUNK_SIZE": 64, "ICL_CONFIG": {"memory_budget_mb": 512.0}})
     clf.device_ = torch.device("cpu")
     clf._build_inference_config()
     assert clf.inference_config_.ROW_CHUNK_SIZE == 64
-    assert clf.inference_config_.ICL_CONFIG.safety_factor == 0.5
+    assert clf.inference_config_.ICL_CONFIG.memory_budget_mb == 512.0
