@@ -169,22 +169,44 @@ class TabICLClassifier(ClassifierMixin, TabICLBaseEstimator):
         - True / False: force on / off.
         - "auto": Enable FA3 from the size heuristic above on CUDA only; always off on other devices.
 
-    offload_mode : str or bool, default='auto'
-        Controls where column-wise embedding outputs are stored during inference.
+    memory_budget_mb : int, default=1024
+        Target memory budget, in MB, for auto-batching at every inference stage
+        (column-wise embedding, row-wise interaction and in-context learning).
+        Each stage sizes its batches from an estimate of the working memory it
+        needs, aiming to stay within the budget, so a smaller budget produces
+        more, smaller batches.
+
+        The estimate is best effort and might be imprecise. Depending on the
+        dataset and the device it might overshoot the allocation target, or be
+        too conservative. Tune the value for your use case and environment. If
+        one-element batches are estimated to exceed the budget, they run anyway
+        and fire a warning.
+
+        The value must be positive; ``fit()`` raises ``ValueError`` otherwise.
+        ``inference_config`` carries a budget per stage and takes precedence over
+        this one.
+
+    offload_mode : Optional[str], default=None
+        Storage tier for column-wise embedding outputs during inference.
         Column-wise embedding produces a large tensor of shape
         (batch_size, n_rows, n_columns, embed_dim) which is the main memory bottleneck.
-        Available options:
-        - ``'auto'``: Automatically choose based on available memory (default).
-        - ``'gpu'`` or ``False``: Keep on GPU. Fastest but limited by VRAM.
-        - ``'cpu'`` or ``True``: Offload to CPU memory.
-        - ``'disk'``: Offload to memory-mapped files (requires ``disk_offload_dir``).
+        - ``None``: No offloading. The output stays on the execution device (default).
+        - ``'cpu'``: Offload to CPU memory.
+        - ``'cpu-nopin'``: Offload to CPU memory without pinning, which suits
+          unified-memory devices.
+        - ``'disk'``: Offload to a file-backed memory mapping (requires
+          ``disk_offload_dir``).
+
+        On a CPU execution device ``'cpu-nopin'`` raises ``ValueError``,
+        ``'disk'`` keeps its disk behaviour, and every other non-``None`` value
+        behaves as ``None`` with one ``DeprecationWarning``.
 
         It only affects column-wise embedding (COL_CONFIG). For finer-grained control
         over all components, use ``inference_config``.
 
     disk_offload_dir : Optional[str], default=None
-        Directory for memory-mapped files used when ``offload_mode='disk'`` or when
-        ``offload_mode='auto'`` falls back to disk offloading.
+        Directory for the memory-mapped files of the disk tier. Required when
+        ``offload_mode='disk'``.
         It only affects column-wise embedding (COL_CONFIG). For finer-grained control
         over all components, use ``inference_config``.
 
@@ -211,18 +233,18 @@ class TabICLClassifier(ClassifierMixin, TabICLBaseEstimator):
 
         When None (default):
             - A new InferenceConfig object is created with default settings
-            - The ``device``, ``use_amp``, ``use_fa3``, ``offload_mode``, ``disk_offload_dir``, and ``verbose``
+            - The ``device``, ``use_amp``, ``use_fa3``, ``memory_budget_mb``, ``offload_mode``, ``disk_offload_dir``, and ``verbose``
               parameters from the class initialization are applied to the relevant components
 
         When Dict with allowed top-level keys "COL_CONFIG", "ROW_CONFIG", "ICL_CONFIG":
             - A new InferenceConfig object is created with default settings
             - Any values explicitly specified in the dictionary will override default defaults
-            - ``device``, ``use_amp``, ``use_fa3``, ``offload_mode``, ``disk_offload_dir``, and ``verbose``
+            - ``device``, ``use_amp``, ``use_fa3``, ``memory_budget_mb``, ``offload_mode``, ``disk_offload_dir``, and ``verbose``
               from the class initialization are used if they are not specified in the dictionary
 
         When InferenceConfig:
             - The provided InferenceConfig object is used directly without modification
-            - ``device``, ``use_amp``, ``use_fa3``, ``offload_mode``, ``disk_offload_dir``, and ``verbose``
+            - ``device``, ``use_amp``, ``use_fa3``, ``memory_budget_mb``, ``offload_mode``, ``disk_offload_dir``, and ``verbose``
               from the class initialization are ignored
             - All settings must be explicitly defined in the provided InferenceConfig object
 
@@ -297,7 +319,8 @@ class TabICLClassifier(ClassifierMixin, TabICLBaseEstimator):
         device: Optional[str | torch.device] = None,
         use_amp: bool | str = "auto",
         use_fa3: bool | str = "auto",
-        offload_mode: str | bool = "auto",
+        memory_budget_mb: int = 1024,
+        offload_mode: Optional[str] = None,
         disk_offload_dir: Optional[str] = None,
         random_state: int | None = 42,
         n_jobs: Optional[int] = None,
@@ -320,6 +343,7 @@ class TabICLClassifier(ClassifierMixin, TabICLBaseEstimator):
         self.device = device
         self.use_amp = use_amp
         self.use_fa3 = use_fa3
+        self.memory_budget_mb = memory_budget_mb
         self.offload_mode = offload_mode
         self.disk_offload_dir = disk_offload_dir
         self.n_jobs = n_jobs
@@ -608,14 +632,15 @@ class TabICLClassifier(ClassifierMixin, TabICLBaseEstimator):
                 shuffle_batch = shuffle_batch.tolist()
 
             with torch.no_grad():
-                out = self.model_(
-                    X=X_batch,
-                    y_train=y_batch,
-                    feature_shuffles=shuffle_batch,
-                    return_logits=True if self.average_logits else False,
-                    softmax_temperature=self.softmax_temperature,
-                    inference_config=self.inference_config_,
-                )
+                with self._oom_guidance():
+                    out = self.model_(
+                        X=X_batch,
+                        y_train=y_batch,
+                        feature_shuffles=shuffle_batch,
+                        return_logits=True if self.average_logits else False,
+                        softmax_temperature=self.softmax_temperature,
+                        inference_config=self.inference_config_,
+                    )
             outputs.append(out.float().cpu().numpy())
 
         return np.concatenate(outputs, axis=0)
@@ -653,13 +678,14 @@ class TabICLClassifier(ClassifierMixin, TabICLBaseEstimator):
 
             X_batch = torch.from_numpy(X_batch).float().to(self.device_)
             with torch.no_grad():
-                out = self.model_.forward_with_cache(
-                    X_test=X_batch,
-                    cache=cache_subset,
-                    return_logits=True if self.average_logits else False,
-                    softmax_temperature=self.softmax_temperature,
-                    inference_config=self.inference_config_,
-                )
+                with self._oom_guidance():
+                    out = self.model_.forward_with_cache(
+                        X_test=X_batch,
+                        cache=cache_subset,
+                        return_logits=True if self.average_logits else False,
+                        softmax_temperature=self.softmax_temperature,
+                        inference_config=self.inference_config_,
+                    )
             outputs.append(out.float().cpu().numpy())
         return np.concatenate(outputs, axis=0)
 

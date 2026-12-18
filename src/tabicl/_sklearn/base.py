@@ -4,8 +4,9 @@ import sys
 import copy
 import pickle
 import warnings
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Optional
+from typing import Iterator, Optional, NoReturn
 from collections import OrderedDict
 
 import numpy as np
@@ -36,6 +37,25 @@ def _check_version_compatibility(metadata: dict) -> None:
                 UserWarning,
                 stacklevel=3,
             )
+
+
+def _is_torch_oom(exc: BaseException) -> bool:
+    """Return True when ``exc`` reports a torch out-of-memory failure.
+
+    Older torch releases raise a plain ``RuntimeError`` with "out of memory" in
+    its text instead of ``OutOfMemoryError``.
+    """
+    oom_types = tuple(
+        oom_type
+        for oom_type in (
+            getattr(torch, "OutOfMemoryError", None),
+            getattr(getattr(torch, "cuda", None), "OutOfMemoryError", None),
+        )
+        if oom_type is not None
+    )
+    if oom_types and isinstance(exc, oom_types):
+        return True
+    return "out of memory" in str(exc).lower()
 
 
 class TabICLBaseEstimator(BaseEstimator):
@@ -156,12 +176,25 @@ class TabICLBaseEstimator(BaseEstimator):
                 "device": self.device_,
                 "use_amp": use_amp,
                 "use_fa3": use_fa3,
+                "memory_budget_mb": self.memory_budget_mb,
                 "verbose": self.verbose,
                 "offload": self.offload_mode,
                 "disk_offload_dir": self.disk_offload_dir,
             },
-            "ROW_CONFIG": {"device": self.device_, "use_amp": use_amp, "use_fa3": use_fa3, "verbose": self.verbose},
-            "ICL_CONFIG": {"device": self.device_, "use_amp": use_amp, "use_fa3": use_fa3, "verbose": self.verbose},
+            "ROW_CONFIG": {
+                "device": self.device_,
+                "use_amp": use_amp,
+                "use_fa3": use_fa3,
+                "memory_budget_mb": self.memory_budget_mb,
+                "verbose": self.verbose,
+            },
+            "ICL_CONFIG": {
+                "device": self.device_,
+                "use_amp": use_amp,
+                "use_fa3": use_fa3,
+                "memory_budget_mb": self.memory_budget_mb,
+                "verbose": self.verbose,
+            },
         }
         if self.inference_config is None:
             self.inference_config_ = InferenceConfig()
@@ -174,6 +207,58 @@ class TabICLBaseEstimator(BaseEstimator):
             self.inference_config_.update_from_dict(init_config)
         else:
             self.inference_config_ = self.inference_config
+
+    @contextmanager
+    def _oom_guidance(self) -> Iterator[None]:
+        """Turn an out-of-memory failure in the enclosed model call into advice."""
+        try:
+            yield
+        except RuntimeError as exc:
+            if not _is_torch_oom(exc):
+                raise
+            self._raise_actionable_oom(exc)
+
+    def _raise_actionable_oom(self, exc: RuntimeError) -> NoReturn:
+        """Raise a ``RuntimeError`` listing the OOM suggestions the configuration leaves open."""
+        runs_on_cpu = self.device_.type == "cpu"
+        if runs_on_cpu:
+            memory = "host memory"
+            memory_advice = "freeing host memory or using a machine with more memory"
+        else:
+            memory = "accelerator memory"
+            memory_advice = "freeing accelerator memory or using a device with more memory"
+
+        suggestions = []
+        if self.batch_size != 1:
+            suggestions.append(
+                "You may consider lowering batch_size to process fewer ensemble members "
+                "per forward pass."
+            )
+
+        offload_tier = self.inference_config_.COL_CONFIG.offload
+        if offload_tier is None and not runs_on_cpu:
+            suggestions.append(
+                'You may consider passing offload_mode="cpu" to keep inference outputs in host '
+                "memory (`cpu-nopin` for integrated or unified memory devices)."
+            )
+
+        if suggestions:
+            suggestions.append(f"If the error persists, you may consider {memory_advice}.")
+        elif runs_on_cpu:
+            suggestions.append(
+                "Inference already processes one ensemble member per forward pass, and the host "
+                "memory available to the process still ran out. "
+                f"You may consider {memory_advice}."
+            )
+        else:
+            suggestions.append(
+                "Inference already uses the smallest batch and the requested offload tier, and the "
+                "free accelerator memory still ran out. "
+                f"You may consider {memory_advice}."
+            )
+
+        paragraphs = [f"TabICL ran out of {memory} during inference.", *suggestions]
+        raise RuntimeError("\n\n".join(paragraphs)) from exc
 
     def _move_cache_to_device(self) -> None:
         """Move KV cache to the current device, auto-upcasting if needed.
