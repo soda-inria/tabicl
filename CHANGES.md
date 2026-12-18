@@ -1,3 +1,12 @@
+2.3.0
+=====
+
+Performance
+-----------
+
+- Lower the peak device memory of `fit` with `kv_cache=True`: parts of the cache are no longer held
+  twice while it is built. ([PR#203](https://github.com/soda-inria/tabicl/pull/203))
+
 2.2.1
 =====
 
