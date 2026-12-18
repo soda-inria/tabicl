@@ -435,7 +435,11 @@ def test_row_chunking_falls_back_to_unchunked(n_classes, embed_with_test):
 
 @pytest.mark.parametrize("device", DEVICES)
 def test_row_chunking_offloads_all_rows_at_once(device, tmp_path):
-    """With row chunking, ``offload`` of ``ROW_CONFIG`` applies to all rows, not to each chunk."""
+    """With row chunking, only the row representations of all rows are offloaded.
+
+    The column embeddings and row representations of a chunk stay on the
+    execution device.
+    """
     skip_if_device_unusable(device)
     torch.manual_seed(0)
     model = TabICL().eval().to(device)
@@ -443,8 +447,8 @@ def test_row_chunking_offloads_all_rows_at_once(device, tmp_path):
     y_train = torch.randint(0, 3, (1, 15), device=device).float()
 
     mgr = {"device": device, "use_amp": False}
-    row_config = {**mgr, "offload": "disk", "disk_offload_dir": str(tmp_path), "disk_cleanup": False}
-    config = InferenceConfig(COL_CONFIG=mgr, ROW_CONFIG=row_config, ICL_CONFIG=mgr, ROW_CHUNK_SIZE=7)
+    disk = {**mgr, "offload": "disk", "disk_offload_dir": str(tmp_path), "disk_cleanup": False}
+    config = InferenceConfig(COL_CONFIG=disk, ROW_CONFIG=disk, ICL_CONFIG=mgr, ROW_CHUNK_SIZE=7)
     with torch.no_grad():
         model(X, y_train, inference_config=config)
 

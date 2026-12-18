@@ -385,9 +385,11 @@ class InferenceConfig:
         only ever materializes them for ``ROW_CHUNK_SIZE`` rows, and keeps the
         much smaller row representations (B, T, C*E) for the whole table. As
         without chunking, those are stored in the tier that ``offload`` of
-        ``ROW_CONFIG`` names. The pass over the training rows that lets the
-        inducing points of the column-wise set transformer attend to them is
-        chunked as well, keeping a single (B, H+C, train_size, E) activation.
+        ``ROW_CONFIG`` names, while ``offload`` of ``COL_CONFIG`` is not used:
+        the column embeddings of a chunk stay on the execution device. The
+        pass over the training rows that lets the inducing points of the
+        column-wise set transformer attend to them is chunked as well, keeping
+        a single (B, H+C, train_size, E) activation.
         Its attention scores take ``nhead * num_inds`` values per row and
         column, so a few hundred rows is usually a good choice. Predictions are
         unchanged up to floating-point noise. Chunking is skipped when

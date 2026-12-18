@@ -377,7 +377,9 @@ class TabICL(nn.Module):
         column embeddings of shape (B, T, H+C, E) then only ever exist for
         ``row_chunk_size`` rows, and only the row representations (B, T, C*E)
         are kept for all rows. As in the unchunked forward pass, those are stored
-        in the tier that ``offload`` of ``ROW_CONFIG`` names.
+        in the tier that ``offload`` of ``ROW_CONFIG`` names. ``offload`` of
+        ``COL_CONFIG`` is not used, as the column embeddings of a chunk stay on
+        the execution device.
 
         Parameters
         ----------
@@ -436,10 +438,11 @@ class TabICL(nn.Module):
                 row_chunk_size=row_chunk_size,
             )
 
-        # The representations of all rows are allocated once in the storage tier
-        # of ROW_CONFIG, so those of each chunk stay on the execution device until
-        # they are copied there.
-        chunk_config = MgrConfig(**inference_config.ROW_CONFIG).update({"offload": None})
+        # The outputs of a chunk stay on the execution device. Only the
+        # representations of all rows, allocated once, go to the storage tier of
+        # ROW_CONFIG.
+        col_chunk_config = MgrConfig(**inference_config.COL_CONFIG).update({"offload": None})
+        row_chunk_config = MgrConfig(**inference_config.ROW_CONFIG).update({"offload": None})
         representations = None
         for start in range(0, T, row_chunk_size):
             end = min(start + row_chunk_size, T)
@@ -451,12 +454,12 @@ class TabICL(nn.Module):
                 y_train=y_chunk,
                 use_cache=True,
                 store_cache=False,
-                mgr_config=inference_config.COL_CONFIG,
+                mgr_config=col_chunk_config,
             )  # (1 or B, chunk, H+C, E)
             if feature_shuffles is not None:
                 embeddings = self.col_embedder.apply_feature_shuffles(embeddings[0].transpose(0, 1), feature_shuffles)
                 embeddings = embeddings.transpose(1, 2)  # (B, chunk, H+C, E)
-            chunk_repr = self.row_interactor(embeddings, mgr_config=chunk_config)  # (B, chunk, C*E)
+            chunk_repr = self.row_interactor(embeddings, mgr_config=row_chunk_config)  # (B, chunk, C*E)
             del embeddings
 
             if representations is None:
