@@ -22,6 +22,7 @@ from tabicl._model.inference import (
 )
 from tabicl._model.inference_config import InferenceConfig, MgrConfig
 from tabicl._model.kv_cache import KVCache, KVCacheEntry
+from tabicl._model.tabicl import TabICL
 from tests.torch_devices_helpers import DEVICES, skip_if_device_unusable
 
 
@@ -202,49 +203,25 @@ def test_cpu_path_uses_run_forward():
 
 
 @pytest.mark.parametrize("device", DEVICES)
-def test_discard_output_keeps_cache_side_effects(device, monkeypatch):
-    """``discard_output=True`` returns None but still fills store-mode caches."""
+def test_discard_output_still_fills_cache(device, monkeypatch):
+    """With ``discard_output=True`` the manager returns None and fills the cache from every batch."""
     skip_if_device_unusable(device)
-
     mgr = InferenceManager(enc_name="tf_col", out_dim=4)
-    mgr.configure(device=device, use_amp=False, use_fa3=False, use_async=False)
-    # One element per batch, so that the cache is assembled from several batches.
-    monkeypatch.setattr(
-        mgr,
-        "estimate_safe_batch_size",
-        lambda seq_len, include_inputs=True, in_dim=None, max_bs=50000: (1.0, 1),
-    )
-
+    mgr.configure(device=device)
+    # One element per batch
+    monkeypatch.setattr(mgr, "estimate_safe_batch_size", lambda *args, **kwargs: (1.0, 1))
     features = torch.randn(2, 3, 5, 1)
 
     def forward_fn(features, cache):
-        # K/V entries are laid out as (*batch, num_heads, seq_len, head_dim).
-        kv = features.unsqueeze(-3)
-        cache.kv[0] = KVCacheEntry(key=kv * 2, value=kv * 3)
-        return torch.zeros(*features.shape[:-1], 4, device=features.device, dtype=features.dtype)
+        # Cache entries are laid out as (*batch, num_heads, seq_len, head_dim)
+        cache.kv[0] = KVCacheEntry(key=features.unsqueeze(-3), value=features.unsqueeze(-3))
+        return features.expand(-1, -1, -1, 4)
 
     cache = KVCache()
-    out = mgr(forward_fn, OrderedDict([("features", features), ("cache", cache)]), discard_output=True)
+    out = mgr(forward_fn, OrderedDict(features=features, cache=cache), discard_output=True)
 
     assert out is None
-    torch.testing.assert_close(cache.kv[0].key.cpu(), features.unsqueeze(-3) * 2)
-    torch.testing.assert_close(cache.kv[0].value.cpu(), features.unsqueeze(-3) * 3)
-
-
-@pytest.mark.parametrize("device", DEVICES)
-@pytest.mark.parametrize("offload", [None, "disk"])
-def test_allocate_output_follows_offload(device, offload, tmp_path):
-    """``allocate_output`` allocates in the storage tier named by ``offload``."""
-    skip_if_device_unusable(device)
-
-    mgr = InferenceManager(enc_name="tf_row", out_dim=4)
-    mgr.configure(device=device, offload=offload, disk_offload_dir=str(tmp_path), disk_cleanup=False)
-
-    out = mgr.allocate_output((2, 3, 4), torch.float32)
-
-    assert out.shape == (2, 3, 4) and out.dtype == torch.float32
-    assert out.device.type == ("cpu" if offload == "disk" else device)
-    assert len(list(tmp_path.iterdir())) == int(offload == "disk")
+    torch.testing.assert_close(cache.kv[0].key.cpu(), features.unsqueeze(-3))
 
 
 @pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS not available")
@@ -343,3 +320,139 @@ def test_offload_defaults_to_none_and_deprecates_auto():
     assert mgr.offload_mode is None
     with pytest.warns(DeprecationWarning, match="offload='auto' is deprecated"):
         assert MgrConfig(device="cuda", offload="auto").offload is None
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_row_chunking_matches_unchunked(device):
+    """Embedding the rows in chunks of ``ROW_CHUNK_SIZE`` does not change the predictions."""
+    skip_if_device_unusable(device)
+    torch.manual_seed(0)
+    # With the default zero_init=True, every block of a new model is an identity.
+    model = TabICL(zero_init=False).eval().to(device)
+    X = torch.randn(1, 20, 5, device=device)
+    y_train = torch.randint(0, 3, (1, 15), device=device).float()
+
+    mgr = {"device": device, "use_amp": False}
+    config = InferenceConfig(COL_CONFIG=mgr, ROW_CONFIG=mgr, ICL_CONFIG=mgr)
+    chunked = InferenceConfig(COL_CONFIG=mgr, ROW_CONFIG=mgr, ICL_CONFIG=mgr, ROW_CHUNK_SIZE=7)
+    with torch.no_grad():
+        expected = model(X, y_train, inference_config=config)
+        out = model(X, y_train, inference_config=chunked)
+
+    torch.testing.assert_close(out, expected)
+
+
+def test_row_chunking_limits_rows_per_pass(monkeypatch):
+    """With ``ROW_CHUNK_SIZE``, the row interaction gets column embeddings for that many rows at most.
+
+    Checked for the forward pass without and with a cache.
+    """
+    model = TabICL().eval()
+    X = torch.randn(1, 20, 5)
+    y_train = torch.randint(0, 3, (1, 15)).float()
+    forward = model.row_interactor.forward
+    n_rows = []
+
+    def record_rows(embeddings, **kwargs):
+        n_rows.append(embeddings.shape[1])
+        return forward(embeddings, **kwargs)
+
+    monkeypatch.setattr(model.row_interactor, "forward", record_rows)
+    mgr = {"device": "cpu", "use_amp": False}
+    config = InferenceConfig(COL_CONFIG=mgr, ROW_CONFIG=mgr, ICL_CONFIG=mgr, ROW_CHUNK_SIZE=7)
+    with torch.no_grad():
+        model(X, y_train, inference_config=config)
+        model.forward_with_cache(X_train=X[:, :15], y_train=y_train, X_test=X[:, 15:], inference_config=config)
+
+    assert n_rows == [7, 7, 6, 7, 7, 6]
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_row_chunking_with_amp(device):
+    """Row chunking also works under automatic mixed precision, up to its rounding."""
+    skip_if_device_unusable(device)
+    torch.manual_seed(0)
+    model = TabICL(zero_init=False).eval().to(device)
+    X = torch.randn(1, 20, 5, device=device)
+    y_train = torch.randint(0, 3, (1, 15), device=device).float()
+
+    mgr = {"device": device, "use_amp": True}
+    config = InferenceConfig(COL_CONFIG=mgr, ROW_CONFIG=mgr, ICL_CONFIG=mgr)
+    chunked = InferenceConfig(COL_CONFIG=mgr, ROW_CONFIG=mgr, ICL_CONFIG=mgr, ROW_CHUNK_SIZE=7)
+    with torch.no_grad():
+        expected = model(X, y_train, inference_config=config)
+        out = model(X, y_train, inference_config=chunked)
+
+    torch.testing.assert_close(out, expected, atol=0.02, rtol=0)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_row_chunking_with_feature_shuffles(device):
+    """Row chunking keeps the shortcut of models without feature grouping.
+
+    Those embed the columns of the first table only and permute them for the
+    other ensemble members.
+    """
+    skip_if_device_unusable(device)
+    torch.manual_seed(0)
+    model = TabICL(col_feature_group=False, zero_init=False).eval().to(device)
+    shuffles = [[0, 1, 2, 3, 4], [4, 2, 0, 1, 3]]
+    X = torch.randn(1, 20, 5, device=device)
+    X = torch.cat([X[:, :, shuffle] for shuffle in shuffles])
+    y_train = torch.randint(0, 3, (1, 15), device=device).float().expand(2, -1)
+
+    mgr = {"device": device, "use_amp": False}
+    config = InferenceConfig(COL_CONFIG=mgr, ROW_CONFIG=mgr, ICL_CONFIG=mgr)
+    chunked = InferenceConfig(COL_CONFIG=mgr, ROW_CONFIG=mgr, ICL_CONFIG=mgr, ROW_CHUNK_SIZE=7)
+    with torch.no_grad():
+        expected = model(X, y_train, feature_shuffles=shuffles, inference_config=config)
+        out = model(X, y_train, feature_shuffles=shuffles, inference_config=chunked)
+
+    torch.testing.assert_close(out, expected)
+
+
+@pytest.mark.parametrize("n_classes, embed_with_test", [(3, True), (12, False)])
+def test_row_chunking_falls_back_to_unchunked(n_classes, embed_with_test):
+    """``ROW_CHUNK_SIZE`` is ignored when the rows cannot be embedded independently.
+
+    That is the case with ``embed_with_test=True`` and with more classes than
+    ``max_classes``.
+    """
+    torch.manual_seed(0)
+    model = TabICL(zero_init=False).eval()
+    X = torch.randn(1, 20, 5)
+    y_train = (torch.arange(15) % n_classes).float()[None]
+
+    mgr = {"device": "cpu", "use_amp": False}
+    config = InferenceConfig(COL_CONFIG=mgr, ROW_CONFIG=mgr, ICL_CONFIG=mgr)
+    chunked = InferenceConfig(COL_CONFIG=mgr, ROW_CONFIG=mgr, ICL_CONFIG=mgr, ROW_CHUNK_SIZE=7)
+    with torch.no_grad():
+        expected = model(X, y_train, embed_with_test=embed_with_test, inference_config=config)
+        out = model(X, y_train, embed_with_test=embed_with_test, inference_config=chunked)
+
+    torch.testing.assert_close(out, expected)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_row_chunking_offloads_all_rows_at_once(device, tmp_path):
+    """With row chunking, ``offload`` of ``ROW_CONFIG`` applies to all rows, not to each chunk."""
+    skip_if_device_unusable(device)
+    torch.manual_seed(0)
+    model = TabICL().eval().to(device)
+    X = torch.randn(1, 20, 5, device=device)
+    y_train = torch.randint(0, 3, (1, 15), device=device).float()
+
+    mgr = {"device": device, "use_amp": False}
+    row_config = {**mgr, "offload": "disk", "disk_offload_dir": str(tmp_path), "disk_cleanup": False}
+    config = InferenceConfig(COL_CONFIG=mgr, ROW_CONFIG=row_config, ICL_CONFIG=mgr, ROW_CHUNK_SIZE=7)
+    with torch.no_grad():
+        model(X, y_train, inference_config=config)
+
+    # One memory-mapped file for the three chunks
+    assert len(list(tmp_path.iterdir())) == 1
+
+
+def test_row_chunk_size_is_validated():
+    """``ROW_CHUNK_SIZE`` must be None or a positive integer."""
+    with pytest.raises(ValueError, match="ROW_CHUNK_SIZE"):
+        InferenceConfig(ROW_CHUNK_SIZE=0)

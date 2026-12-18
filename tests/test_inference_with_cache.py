@@ -69,3 +69,26 @@ def test_repr_cache_from_offloaded_representations(device):
         )
 
     assert torch.isfinite(out).all()
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_row_chunking_with_cache(device):
+    """Storing and using a cache in chunks of ``ROW_CHUNK_SIZE`` rows does not change the predictions."""
+    skip_if_device_unusable(device)
+    torch.manual_seed(0)
+    # With the default zero_init=True, every block of a new model is an identity.
+    model = TabICL(zero_init=False).eval().to(device)
+    X_train = torch.randn(1, 20, 5, device=device)
+    y_train = torch.randint(0, 3, (1, 20), device=device).float()
+    X_test = torch.randn(1, 10, 5, device=device)
+
+    mgr = {"device": device, "use_amp": False}
+    config = InferenceConfig(COL_CONFIG=mgr, ROW_CONFIG=mgr, ICL_CONFIG=mgr)
+    chunked = InferenceConfig(COL_CONFIG=mgr, ROW_CONFIG=mgr, ICL_CONFIG=mgr, ROW_CHUNK_SIZE=7)
+    with torch.no_grad():
+        model.forward_with_cache(X_train=X_train, y_train=y_train, inference_config=config)
+        expected = model.forward_with_cache(X_test=X_test, use_cache=True, store_cache=False, inference_config=config)
+        model.forward_with_cache(X_train=X_train, y_train=y_train, inference_config=chunked)
+        out = model.forward_with_cache(X_test=X_test, use_cache=True, store_cache=False, inference_config=chunked)
+
+    torch.testing.assert_close(out, expected)
