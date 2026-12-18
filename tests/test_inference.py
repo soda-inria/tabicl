@@ -383,7 +383,7 @@ def test_row_chunking_with_amp(device):
         expected = model(X, y_train, inference_config=config)
         out = model(X, y_train, inference_config=chunked)
 
-    torch.testing.assert_close(out, expected, atol=0.02, rtol=0)
+    torch.testing.assert_close(out, expected, atol=5e-3, rtol=0)
 
 
 @pytest.mark.parametrize("device", DEVICES)
