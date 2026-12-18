@@ -300,6 +300,11 @@ class MgrConfig:
             raise KeyError(f"Invalid config key: {key}. Allowed keys: {self._ALLOWED_KEYS}")
 
         if key == "offload":
+            # None requests no offload, so there is no request to interpret
+            # against an execution device.
+            if value is None:
+                setattr(self, key, None)
+                return
             device = resolve_torch_device(getattr(self, "device", None))
             setattr(self, key, _resolve_offload(value, device))
             return
