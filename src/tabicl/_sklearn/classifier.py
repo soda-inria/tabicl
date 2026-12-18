@@ -17,7 +17,7 @@ from sklearn.preprocessing import LabelEncoder
 from huggingface_hub import hf_hub_download
 from huggingface_hub.utils import LocalEntryNotFoundError
 
-from .base import TabICLBaseEstimator, _is_torch_oom
+from .base import TabICLBaseEstimator
 from .preprocessing import TransformToNumerical, EnsembleGenerator
 from .sklearn_utils import validate_data, _num_samples
 
@@ -632,7 +632,7 @@ class TabICLClassifier(ClassifierMixin, TabICLBaseEstimator):
                 shuffle_batch = shuffle_batch.tolist()
 
             with torch.no_grad():
-                try:
+                with self._oom_guidance():
                     out = self.model_(
                         X=X_batch,
                         y_train=y_batch,
@@ -641,10 +641,6 @@ class TabICLClassifier(ClassifierMixin, TabICLBaseEstimator):
                         softmax_temperature=self.softmax_temperature,
                         inference_config=self.inference_config_,
                     )
-                except RuntimeError as exc:
-                    if not _is_torch_oom(exc):
-                        raise
-                    self._raise_actionable_oom(exc)
             outputs.append(out.float().cpu().numpy())
 
         return np.concatenate(outputs, axis=0)
@@ -682,7 +678,7 @@ class TabICLClassifier(ClassifierMixin, TabICLBaseEstimator):
 
             X_batch = torch.from_numpy(X_batch).float().to(self.device_)
             with torch.no_grad():
-                try:
+                with self._oom_guidance():
                     out = self.model_.forward_with_cache(
                         X_test=X_batch,
                         cache=cache_subset,
@@ -690,10 +686,6 @@ class TabICLClassifier(ClassifierMixin, TabICLBaseEstimator):
                         softmax_temperature=self.softmax_temperature,
                         inference_config=self.inference_config_,
                     )
-                except RuntimeError as exc:
-                    if not _is_torch_oom(exc):
-                        raise
-                    self._raise_actionable_oom(exc)
             outputs.append(out.float().cpu().numpy())
         return np.concatenate(outputs, axis=0)
 

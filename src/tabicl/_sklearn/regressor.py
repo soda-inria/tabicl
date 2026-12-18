@@ -16,7 +16,7 @@ from sklearn.utils.validation import check_is_fitted
 from huggingface_hub import hf_hub_download
 from huggingface_hub.utils import LocalEntryNotFoundError
 
-from .base import TabICLBaseEstimator, _is_torch_oom
+from .base import TabICLBaseEstimator
 from .preprocessing import TransformToNumerical, EnsembleGenerator
 from .sklearn_utils import validate_data, _num_samples
 
@@ -551,7 +551,7 @@ class TabICLRegressor(RegressorMixin, TabICLBaseEstimator):
             y_batch = torch.from_numpy(y_batch).float().to(self.device_)
 
             with torch.no_grad():
-                try:
+                with self._oom_guidance():
                     out = self.model_.predict_stats(
                         X_batch,
                         y_batch,
@@ -559,10 +559,6 @@ class TabICLRegressor(RegressorMixin, TabICLBaseEstimator):
                         alphas=alphas,
                         inference_config=self.inference_config_,
                     )
-                except RuntimeError as exc:
-                    if not _is_torch_oom(exc):
-                        raise
-                    self._raise_actionable_oom(exc)
                 if isinstance(out, dict):
                     for key in output_type:
                         results[key].append(out[key].float().cpu().numpy())
@@ -625,7 +621,7 @@ class TabICLRegressor(RegressorMixin, TabICLBaseEstimator):
 
             X_batch = torch.from_numpy(X_batch).float().to(self.device_)
             with torch.no_grad():
-                try:
+                with self._oom_guidance():
                     out = self.model_.predict_stats_with_cache(
                         X_test=X_batch,
                         output_type=output_type,
@@ -633,10 +629,6 @@ class TabICLRegressor(RegressorMixin, TabICLBaseEstimator):
                         cache=cache_subset,
                         inference_config=self.inference_config_,
                     )
-                except RuntimeError as exc:
-                    if not _is_torch_oom(exc):
-                        raise
-                    self._raise_actionable_oom(exc)
                 if isinstance(out, dict):
                     for key in output_type:
                         results[key].append(out[key].float().cpu().numpy())

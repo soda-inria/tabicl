@@ -4,8 +4,9 @@ import sys
 import copy
 import pickle
 import warnings
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Optional, NoReturn
+from typing import Iterator, Optional, NoReturn
 from collections import OrderedDict
 
 import numpy as np
@@ -39,13 +40,10 @@ def _check_version_compatibility(metadata: dict) -> None:
 
 
 def _is_torch_oom(exc: BaseException) -> bool:
-    """Return True when ``exc`` reports an accelerator out-of-memory failure.
+    """Return True when ``exc`` reports a torch out-of-memory failure.
 
-    Recent torch releases raise :class:`torch.OutOfMemoryError` while older ones
-    raise a plain :class:`RuntimeError` carrying "out of memory" in its text, so
-    the type check and the text check are both needed. Every other
-    :class:`RuntimeError` is a shape, dtype or device mismatch and must keep its
-    own message.
+    Older torch releases raise a plain ``RuntimeError`` with "out of memory" in
+    its text instead of ``OutOfMemoryError``.
     """
     oom_types = tuple(
         oom_type
@@ -210,53 +208,56 @@ class TabICLBaseEstimator(BaseEstimator):
         else:
             self.inference_config_ = self.inference_config
 
-    def _resolved_offload_mode(self) -> Optional[str]:
-        """Return the offload tier inference will use, or None for no offloading.
-
-        ``offload_mode`` accepts deprecated spellings that resolve to ``None``,
-        so the tier that matters is the one held by the inference configuration
-        built at fit time. The raw attribute is the fallback for an estimator
-        that has no configuration yet.
-        """
-        config = getattr(self, "inference_config_", None)
-        if config is None:
-            return self.offload_mode
-        return getattr(config.COL_CONFIG, "offload", None)
+    @contextmanager
+    def _oom_guidance(self) -> Iterator[None]:
+        """Turn an out-of-memory failure in the enclosed model call into advice."""
+        try:
+            yield
+        except RuntimeError as exc:
+            if not _is_torch_oom(exc):
+                raise
+            self._raise_actionable_oom(exc)
 
     def _raise_actionable_oom(self, exc: RuntimeError) -> NoReturn:
-        """Re-raise a torch out-of-memory failure with the remedies in reach.
+        """Raise a ``RuntimeError`` listing the OOM suggestions the configuration leaves open."""
+        runs_on_cpu = self.device_.type == "cpu"
+        if runs_on_cpu:
+            memory = "host memory"
+            memory_advice = "freeing host memory or using a machine with more memory"
+        else:
+            memory = "accelerator memory"
+            memory_advice = "freeing accelerator memory or using a device with more memory"
 
-        Called from the batched forward loops, around the model call, because
-        the suggested parameters are estimator settings. The message names only
-        the remedies the current configuration leaves open, and keeps the torch
-        error as ``__cause__`` so the original allocation failure stays visible.
-        The raised type is ``RuntimeError``, which is what callers already catch.
-        """
-        remedies = []
+        suggestions = []
         if self.batch_size != 1:
-            remedies.append("Pass batch_size=1 to process one ensemble member per forward pass.")
-
-        offload_tier = self._resolved_offload_mode()
-        if offload_tier is None:
-            remedies.append('Pass offload_mode="cpu" to keep inference outputs in host memory.')
-        if offload_tier in (None, "cpu") and self.device_.type != "cpu":
-            remedies.append(
-                "On a device with integrated or unified memory, such as Apple silicon, pass "
-                'offload_mode="cpu-nopin" instead: pinned host memory cannot be paged there.'
+            suggestions.append(
+                "You may consider lowering batch_size to process fewer ensemble members "
+                "per forward pass."
             )
 
-        if remedies:
-            remedies.append(
-                "If the error persists, free accelerator memory or use a device with more memory."
+        offload_tier = self.inference_config_.COL_CONFIG.offload
+        if offload_tier is None and not runs_on_cpu:
+            suggestions.append(
+                'You may consider passing offload_mode="cpu" to keep inference outputs in host '
+                "memory (`cpu-nopin` for integrated or unified memory devices)."
+            )
+
+        if suggestions:
+            suggestions.append(f"If the error persists, you may consider {memory_advice}.")
+        elif runs_on_cpu:
+            suggestions.append(
+                "Inference already processes one ensemble member per forward pass, and the host "
+                "memory available to the process still ran out. "
+                f"You may consider {memory_advice}."
             )
         else:
-            remedies.append(
+            suggestions.append(
                 "Inference already uses the smallest batch and the requested offload tier, and the "
-                "free accelerator memory still ran out. Free accelerator memory or use a device "
-                "with more memory."
+                "free accelerator memory still ran out. "
+                f"You may consider {memory_advice}."
             )
 
-        paragraphs = ["TabICL ran out of accelerator memory during inference.", *remedies]
+        paragraphs = [f"TabICL ran out of {memory} during inference.", *suggestions]
         raise RuntimeError("\n\n".join(paragraphs)) from exc
 
     def _move_cache_to_device(self) -> None:
