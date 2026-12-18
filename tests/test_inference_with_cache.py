@@ -76,6 +76,8 @@ def test_cache_concat_empties_its_inputs():
     """``TabICLCache.concat`` removes the keys and values from the caches it merges.
 
     Otherwise the cache is held twice until the merge is done.
+
+    Non-regression test for https://github.com/soda-inria/tabicl/pull/203.
     """
     torch.manual_seed(0)
     key, value = torch.randn(2, 1, 8, 20, 64)
