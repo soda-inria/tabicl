@@ -30,6 +30,17 @@ from .._torch_devices import device_uses_unified_host_memory, resolve_torch_devi
 _OutOfMemoryError = getattr(torch, "OutOfMemoryError", torch.cuda.OutOfMemoryError)
 
 
+def _is_oom_error(exc: BaseException) -> bool:
+    """Return whether ``exc`` means the device ran out of memory.
+
+    CUDA and XPU raise ``torch.OutOfMemoryError``, but MPS raises a plain
+    ``RuntimeError`` ("MPS backend out of memory ..."), so match on the message too.
+    """
+    if isinstance(exc, _OutOfMemoryError):
+        return True
+    return isinstance(exc, RuntimeError) and "out of memory" in str(exc).lower()
+
+
 def devices_match(a: torch.device, b: torch.device) -> bool:
     """Return whether two devices refer to the same backend placement.
 
@@ -1439,7 +1450,9 @@ class InferenceManager:
         if batch_size >= total_bs:
             try:
                 out = self._run_forward(forward_fn, self._prepare_inputs(inputs))
-            except _OutOfMemoryError as e:
+            except RuntimeError as e:
+                if not _is_oom_error(e):
+                    raise
                 if total_bs <= self.min_batch_size:
                     raise RuntimeError(
                         f"Failed to execute even with minimum batch size {self.min_batch_size}. Error: {e}"
@@ -1543,7 +1556,9 @@ class InferenceManager:
 
                 return outputs
 
-            except _OutOfMemoryError as e:
+            except RuntimeError as e:
+                if not _is_oom_error(e):
+                    raise
                 if async_copy is not None:
                     async_copy.clear()
 

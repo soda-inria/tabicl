@@ -1,3 +1,13 @@
+2.2.2
+=====
+
+Bug fixes
+---------
+
+- Fix inference on Apple Silicon MPS crashing when the device runs out of memory instead of
+  retrying with smaller batches. MPS reports it as a plain `RuntimeError` rather than
+  `torch.OutOfMemoryError`, so the out-of-memory recovery did not catch it.
+
 2.2.1
 =====
 
