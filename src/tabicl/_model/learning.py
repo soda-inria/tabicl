@@ -267,9 +267,10 @@ class ICLearning(nn.Module):
             Ry_train = self.y_encoder(y_train.float())
         else:  # Regression
             Ry_train = self.y_encoder(y_train.unsqueeze(-1))
-        # Don't change R in-place, as the labels would be added again in case of an OOM retry.
-        R = R.clone()
-        R[:, :train_size] += Ry_train
+        # Under partial freezing R is a no-grad view; detach gives an autograd leaf that shares storage.
+        if torch.is_grad_enabled() and not R.requires_grad:
+            R = R.detach()
+        R[:, :train_size] = R[:, :train_size] + Ry_train
 
         src = self.tf_icl(R, train_size=train_size)
         if self.norm_first:
@@ -474,10 +475,14 @@ class ICLearning(nn.Module):
                 out = []
                 train_size = y_train.shape[1]
                 for ri, yi in zip(R, y_train):
-                    if mgr_config.offload:
-                        ri, yi = ri.cpu(), yi.cpu()
-                    else:
+                    # ``"cpu"`` and ``"disk"`` move the row representations to host memory.
+                    offload = getattr(mgr_config, "offload", None)
+                    if isinstance(offload, str):
+                        offload = offload.strip().lower()
+                    if offload in (None, "gpu"):
                         ri, yi = ri.to(mgr_config.device), yi.to(mgr_config.device)
+                    else:
+                        ri, yi = ri.cpu(), yi.cpu()
                     self._fit_hierarchical(ri[:train_size], yi)
                     probs = self._predict_hierarchical(ri[train_size:])
                     out.append(probs)
@@ -717,9 +722,7 @@ class ICLearning(nn.Module):
                 Ry_train = self.y_encoder(y_train.float())
             else:  # Regression
                 Ry_train = self.y_encoder(y_train.unsqueeze(-1))
-            # Don't change R in-place, as the labels would be added again in case of an OOM retry.
-            R = R.clone()
-            R[:, :train_size] += Ry_train
+            R[:, :train_size] = R[:, :train_size] + Ry_train
 
         src = self.tf_icl.forward_with_cache(
             R,
