@@ -239,7 +239,7 @@ class TabICLBaseEstimator(BaseEstimator):
         if offload_tier is None and not runs_on_cpu:
             suggestions.append(
                 'You may consider passing offload_mode="cpu" to keep inference outputs in host '
-                "memory (`cpu-nopin` for integrated or unified memory devices)."
+                "memory."
             )
 
         if suggestions:

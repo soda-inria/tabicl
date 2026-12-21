@@ -15,28 +15,23 @@ API changes
 -----------
 
 -  The top-level parameter `offload_mode` of `TabICLClassifier` and
-  `TabICLRegressor` now defaults to `None`. It accepts the names `"cpu"`,
-  `"cpu-nopin"` and `"disk"`. `None` (the default) keeps outputs on the execution
-  device, `"cpu"` in host memory and `"disk"` in a file-backed memory mapping. A
-  spelling with a different case or surrounding whitespace (`"CPU"`, `" disk "`)
-  is accepted with a `DeprecationWarning` that names the standard spelling, and
-  the next release will accept the standard spelling only.
+  `TabICLRegressor` now defaults to `None`. It accepts the names `"cpu"` and
+  `"disk"`. `None` (the default) keeps outputs on the execution device, `"cpu"`
+  in host memory and `"disk"` in a file-backed memory mapping. A spelling with a
+  different case or surrounding whitespace (`"CPU"`, `" disk "`) is accepted with
+  a `DeprecationWarning` that names the standard spelling, and the next release
+  will accept the standard spelling only.
 
-- `offload_mode="auto"`, `offload_mode="gpu"`, `offload_mode=False` and
-  `offload_mode=True` are deprecated aliases. `"auto"`, `"gpu"` and `False` select
-  no offloading, exactly as `None` does, and `True` selects `"cpu-nopin"`. Each one
-  emits a `DeprecationWarning` naming the value to pass instead: `None` for
-  `"auto"`, `"gpu"` and `False`, `"cpu-nopin"` for `True`. The next release will
-  remove them.
+- `offload_mode="auto"`, `offload_mode="gpu"` and `offload_mode=False` are
+  deprecated aliases for no offloading, exactly as `None` is, and
+  `offload_mode=True` is a deprecated alias for `"cpu"`. Each one emits a
+  `DeprecationWarning` naming the value to pass instead, `None` for the first
+  three and `"cpu"` for `True`. The next release will remove them.
 
-- new value `offload_mode="cpu-nopin"` offloads outputs to CPU memory without
-  pinning, which suits unified-memory devices.
-
-- On a CPU execution device, `offload_mode="cpu-nopin"` raises `ValueError`.
-  `"cpu"`, `"gpu"`, `"auto"`, `True`, `False` and their case or whitespace
-  variants behave as `None` there and emit a `DeprecationWarning`, and the next
-  release will raise an error on a CPU execution device for them. Each keeps its
-  meaning on an accelerator.
+- On a CPU execution device, `"cpu"`, `"gpu"`, `"auto"`, `True`, `False` and
+  their case or whitespace variants behave as `None` and emit a
+  `DeprecationWarning`, and the next release will raise an error on a CPU
+  execution device for them. Each keeps its meaning on an accelerator.
 
 - `offload_mode="disk"` can now also run on a CPU execution device. It requires
   `disk_offload_dir`.

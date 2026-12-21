@@ -14,17 +14,15 @@ from tabicl._model.inference import InferenceManager, OffloadMode
 from tabicl._model.inference_config import MgrConfig
 
 ERROR_RE = (
-    r"offload must be one of None, 'cpu', 'cpu-nopin' or 'disk' "
+    r"offload must be one of None, 'cpu' or 'disk' "
     r"\(default None: no offloading\); got .*"
 )
 
 OFFLOAD_AUTO_RE = r"offload='auto' is deprecated and behaves exactly as None"
 
+OFFLOAD_TRUE_RE = r"offload=True is deprecated and behaves exactly as 'cpu'"
+
 OFFLOAD_CPU_DEVICE_RE = r"offload=.* has no effect on a CPU execution device"
-OFFLOAD_CPU_NOPIN_RE = (
-    r"offload='cpu-nopin' stores the output in host memory without pinning, which "
-    r"applies to the host memory of an accelerator"
-)
 
 
 def _manager(device: str = "cpu", **kwargs) -> InferenceManager:
@@ -65,7 +63,6 @@ def _force_multiple_batches(monkeypatch, mgr: InferenceManager) -> None:
     [
         (None, None),
         ("cpu", OffloadMode.CPU),
-        ("cpu-nopin", OffloadMode.CPU_NOPIN),
         ("disk", OffloadMode.DISK),
     ],
 )
@@ -85,7 +82,7 @@ def test_configure_rejects_every_other_value_with_the_accepted_set(value):
         _manager(offload=value)
 
 
-@pytest.mark.parametrize("mode", [OffloadMode.CPU, OffloadMode.CPU_NOPIN, OffloadMode.DISK])
+@pytest.mark.parametrize("mode", [OffloadMode.CPU, OffloadMode.DISK])
 def test_offload_rejects_the_internal_enum(mode, tmp_path):
     """The accepted values are the ones a user can write; the enum stays internal."""
     with pytest.raises(ValueError, match=ERROR_RE):
@@ -112,7 +109,7 @@ def test_auto_alias_is_accepted_and_warns(value):
 
 def test_config_layer_accepts_the_accelerator_tier_names():
     assert MgrConfig(offload=None).offload is None
-    for name in ("cpu", "cpu-nopin", "disk"):
+    for name in ("cpu", "disk"):
         assert MgrConfig(device="cuda", offload=name).offload == name
 
 
@@ -120,23 +117,25 @@ def test_config_layer_stores_the_canonical_tier_name():
     """A tier name given in another case or with spaces is stored in its standard spelling."""
     assert MgrConfig(device="cuda", offload=" DISK ").offload == "disk"
     assert MgrConfig(device="cuda", offload="CPU").offload == "cpu"
-    assert MgrConfig(device="cuda", offload="CPU-NOPIN").offload == "cpu-nopin"
+
+
+def test_true_alias_selects_the_cpu_tier():
+    """``offload=True`` is the deprecated spelling of the ``"cpu"`` tier."""
+    with pytest.warns(DeprecationWarning, match=OFFLOAD_TRUE_RE):
+        assert MgrConfig(device="cuda", offload=True).offload == "cpu"
 
 
 # ---------------------------------------------------------------------------
 # The CPU execution device: the config layer resolves deprecated values to None
-# and refuses cpu-nopin
 # ---------------------------------------------------------------------------
 
 CPU_ALIAS_VALUES = ["cpu", "gpu", "auto", True, False, "CPU", " cpu ", "AUTO"]
 
-CPU_NOPIN_SPELLINGS = ["cpu-nopin", "CPU-NOPIN", " cpu-nopin "]
-
 
 def test_configure_maps_the_canonical_names_on_a_cpu_device():
     """The CPU execution device rule sits in the config layer, so a name maps on either device."""
-    mgr = _manager(device="cpu", offload="cpu-nopin")
-    assert mgr.offload_mode is OffloadMode.CPU_NOPIN
+    mgr = _manager(device="cpu", offload="cpu")
+    assert mgr.offload_mode is OffloadMode.CPU
 
 
 @pytest.mark.parametrize("value", CPU_ALIAS_VALUES)
@@ -146,12 +145,6 @@ def test_the_config_layer_aliases_the_same_values_to_none_on_a_cpu_device(value)
         config = MgrConfig(offload=value, device="cpu")
     assert len(records) == 1
     assert config.offload is None
-
-
-@pytest.mark.parametrize("value", CPU_NOPIN_SPELLINGS)
-def test_the_config_layer_refuses_cpu_nopin_on_a_cpu_device(value):
-    with pytest.raises(ValueError, match=OFFLOAD_CPU_NOPIN_RE):
-        MgrConfig(offload=value, device="cpu")
 
 
 @pytest.mark.parametrize("value", [None, "disk"])
@@ -165,10 +158,7 @@ def test_config_layer_resolves_the_tiers_against_its_stored_device():
     """The device key decides, whatever order the keys arrive in."""
     with pytest.warns(DeprecationWarning, match=OFFLOAD_CPU_DEVICE_RE):
         assert MgrConfig(device="cpu", offload="cpu").offload is None
-    with pytest.raises(ValueError, match=OFFLOAD_CPU_NOPIN_RE):
-        MgrConfig(offload="cpu-nopin", device="cpu")
-    for name in ("cpu", "cpu-nopin"):
-        assert MgrConfig(offload=name, device="cuda").offload == name
+    assert MgrConfig(offload="cpu", device="cuda").offload == "cpu"
 
 
 @pytest.mark.parametrize("max_pinned, expected_pinned", [(32768.0, True), (0.0, False)])
@@ -194,31 +184,6 @@ def test_cpu_tier_picks_pinned_memory_by_output_size(monkeypatch, max_pinned, ex
 
     assert seen["pin_memory"] is expected_pinned
     assert out.shape == (2, 5, 4)
-
-
-def test_cpu_nopin_never_pins_and_says_nothing_about_it(monkeypatch, capsys):
-    """A cpu-nopin output is never pinned, and the budget-rollover line stays silent.
-
-    A CPU-bound manager cannot request the tier, so the resolved mode is set
-    directly; the allocation rule is the subject of the test.
-    """
-    real_empty = torch.empty
-    seen = {}
-
-    def _spy(*args, **kwargs):
-        seen["pin_memory"] = kwargs.get("pin_memory")
-        kwargs["pin_memory"] = False  # a pinned allocation needs a CUDA driver
-        return real_empty(*args, **kwargs)
-
-    mgr = _manager(max_pinned_memory_mb=32768.0, verbose=True)
-    mgr.offload_mode = OffloadMode.CPU_NOPIN
-    _force_multiple_batches(monkeypatch, mgr)
-    monkeypatch.setattr(inference.torch, "empty", _spy)
-    out = mgr(_forward, _inputs())
-
-    assert seen["pin_memory"] is False
-    assert out.is_pinned() is False
-    assert "regular (non-pinned) CPU memory" not in capsys.readouterr().out
 
 
 def test_disk_request_requires_a_directory():

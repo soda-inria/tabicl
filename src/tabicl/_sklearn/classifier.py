@@ -192,14 +192,12 @@ class TabICLClassifier(ClassifierMixin, TabICLBaseEstimator):
         (batch_size, n_rows, n_columns, embed_dim) which is the main memory bottleneck.
         - ``None``: No offloading. The output stays on the execution device (default).
         - ``'cpu'``: Offload to CPU memory.
-        - ``'cpu-nopin'``: Offload to CPU memory without pinning, which suits
-          unified-memory devices.
         - ``'disk'``: Offload to a file-backed memory mapping (requires
           ``disk_offload_dir``).
 
-        On a CPU execution device ``'cpu-nopin'`` raises ``ValueError``,
-        ``'disk'`` keeps its disk behaviour, and every other non-``None`` value
-        behaves as ``None`` with one ``DeprecationWarning``.
+        On a CPU execution device ``'disk'`` keeps its disk behaviour, and every
+        other non-``None`` value behaves as ``None`` with one
+        ``DeprecationWarning``.
 
         It only affects column-wise embedding (COL_CONFIG). For finer-grained control
         over all components, use ``inference_config``.
