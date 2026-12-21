@@ -43,7 +43,10 @@ API changes
   budget produces more, smaller batches. It is a best-effort estimate: it can
   overshoot the allocation target or be too conservative, users can optimize
   the compute-time/memory tradeoff by tuning the value for their workload and
-  device if necessary.
+  device if necessary. The budget covers the transient activations of the
+  transformers during inference, not their outputs. Those can be moved to
+  another storage with `offload_mode`, taking further pressure off device
+  memory.
 
 - A sequence whose single element is estimated to exceed `memory_budget_mb` runs in
   one-element batches and emits a `RuntimeWarning`.

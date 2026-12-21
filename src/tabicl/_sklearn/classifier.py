@@ -186,6 +186,10 @@ class TabICLClassifier(ClassifierMixin, TabICLBaseEstimator):
         ``inference_config`` carries a budget per stage and takes precedence over
         this one.
 
+        The budget covers the transient activations of the transformers during
+        inference, not their outputs. Those can be moved to another storage with
+        ``offload_mode``, taking further pressure off device memory.
+
     offload_mode : Optional[str], default=None
         Storage tier for column-wise embedding outputs during inference.
         Column-wise embedding produces a large tensor of shape
