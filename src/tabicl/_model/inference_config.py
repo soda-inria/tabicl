@@ -11,7 +11,7 @@ from .._torch_devices import resolve_torch_device
 
 
 _OFFLOAD_ERROR = (
-    "offload must be one of None, 'cpu', 'cpu-nopin' or 'disk' "
+    "offload must be one of None, 'cpu' or 'disk' "
     "(default None: no offloading); got {value!r}"
 )
 
@@ -59,13 +59,7 @@ _OFFLOAD_CPU_DEVICE_WARNING = (
     "It will raise an error on a CPU execution device in the next release."
 )
 
-_OFFLOAD_CPU_NOPIN_ERROR = (
-    "offload='cpu-nopin' stores the output in host memory without pinning, which "
-    "applies to the host memory of an accelerator; a CPU execution device "
-    "already holds the output. Pass None instead."
-)
-
-_OFFLOAD_TIERS = ("cpu", "cpu-nopin", "disk")
+_OFFLOAD_TIERS = ("cpu", "disk")
 
 
 def _warn_deprecation(message):
@@ -90,14 +84,16 @@ def _warn_cpu_device_offload(passed):
 def _resolve_offload(value, exe_device):
     """Resolve an ``offload`` value to ``None`` or a canonical tier name.
 
-    On a CPU execution device ``"cpu-nopin"`` raises :class:`ValueError` and
-    every other non-``None`` value but ``"disk"`` resolves to ``None`` with one
-    :class:`DeprecationWarning`. Invalid values raise :class:`ValueError`.
+    On a CPU execution device every non-``None`` value but ``"disk"`` resolves
+    to ``None`` with one :class:`DeprecationWarning`. Invalid values raise
+    :class:`ValueError`.
     """
     if value is None:
         return None
     if isinstance(value, bool):
-        tier = "cpu-nopin" if value else None
+        # ``True`` is the deprecated boolean spelling of the ``"cpu"`` tier,
+        # ``False`` the deprecated boolean spelling of no offloading.
+        tier = "cpu" if value else None
     elif isinstance(value, str):
         key = value.strip().lower()
         if key in _OFFLOAD_TIERS:
@@ -110,13 +106,11 @@ def _resolve_offload(value, exe_device):
         raise ValueError(_OFFLOAD_ERROR.format(value=value))
 
     if exe_device.type == "cpu" and tier != "disk":
-        if tier == "cpu-nopin" and not isinstance(value, bool):
-            raise ValueError(_OFFLOAD_CPU_NOPIN_ERROR)
         _warn_cpu_device_offload(value)
         return None
 
     if isinstance(value, bool):
-        replacement = "cpu-nopin" if value else None
+        replacement = "cpu" if value else None
         _warn_deprecation(_OFFLOAD_BOOL_WARNING.format(passed=value, replacement=replacement))
     elif tier is None:
         if value.strip().lower() == "auto":
@@ -156,13 +150,11 @@ class MgrConfig:
       - ``None`` (default): No offloading. The output stays on the execution device.
       - ``"cpu"``: Offload to CPU memory. Uses pinned memory for outputs up to
         ``max_pinned_memory_mb``, regular memory above that.
-      - ``"cpu-nopin"``: Offload to CPU memory without pinning. Use on unified
-        memory, where a pinned buffer cannot be paged.
       - ``"disk"``: Offload to a file-backed memory mapping.
 
-      On a CPU execution device ``"cpu-nopin"`` raises :class:`ValueError`,
-      ``"disk"`` keeps its disk behaviour, and every other non-``None`` value
-      behaves as ``None`` with one :class:`DeprecationWarning`.
+      On a CPU execution device ``"disk"`` keeps its disk behaviour, and every
+      other non-``None`` value behaves as ``None`` with one
+      :class:`DeprecationWarning`.
 
     **CPU offloading:**
 
@@ -300,6 +292,11 @@ class MgrConfig:
             raise KeyError(f"Invalid config key: {key}. Allowed keys: {self._ALLOWED_KEYS}")
 
         if key == "offload":
+            # None requests no offload, so there is no request to interpret
+            # against an execution device.
+            if value is None:
+                setattr(self, key, None)
+                return
             device = resolve_torch_device(getattr(self, "device", None))
             setattr(self, key, _resolve_offload(value, device))
             return
@@ -371,9 +368,8 @@ class InferenceConfig:
 
     ``offload`` names the storage tier for outputs: ``None`` keeps them on the
     execution device, ``"cpu"`` in host memory and ``"disk"`` in a file-backed
-    mapping. On a CPU execution device ``"cpu-nopin"`` raises
-    :class:`ValueError`, ``"disk"`` keeps its disk behaviour, and every other
-    non-``None`` value behaves as ``None`` with one
+    mapping. On a CPU execution device ``"disk"`` keeps its disk behaviour, and
+    every other non-``None`` value behaves as ``None`` with one
     :class:`DeprecationWarning`.
 
     Attributes

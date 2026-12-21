@@ -155,20 +155,22 @@ class TabICLRegressor(RegressorMixin, TabICLBaseEstimator):
         ``inference_config`` carries a budget per stage and takes precedence over
         this one.
 
+        The budget covers the transient activations of the transformers during
+        inference, not their outputs. Those can be moved to another storage with
+        ``offload_mode``, taking further pressure off device memory.
+
     offload_mode : Optional[str], default=None
         Storage tier for column-wise embedding outputs during inference.
         Column-wise embedding produces a large tensor of shape
         (batch_size, n_rows, n_columns, embed_dim) which is the main memory bottleneck.
         - ``None``: No offloading. The output stays on the execution device (default).
         - ``'cpu'``: Offload to CPU memory.
-        - ``'cpu-nopin'``: Offload to CPU memory without pinning, which suits
-          unified-memory devices.
         - ``'disk'``: Offload to a file-backed memory mapping (requires
           ``disk_offload_dir``).
 
-        On a CPU execution device ``'cpu-nopin'`` raises ``ValueError``,
-        ``'disk'`` keeps its disk behaviour, and every other non-``None`` value
-        behaves as ``None`` with one ``DeprecationWarning``.
+        On a CPU execution device ``'disk'`` keeps its disk behaviour, and every
+        other non-``None`` value behaves as ``None`` with one
+        ``DeprecationWarning``.
 
         It only affects column-wise embedding (COL_CONFIG). For finer-grained control
         over all components, use ``inference_config``.
@@ -553,13 +555,14 @@ class TabICLRegressor(RegressorMixin, TabICLBaseEstimator):
             y_batch = torch.from_numpy(y_batch).float().to(self.device_)
 
             with torch.no_grad():
-                out = self.model_.predict_stats(
-                    X_batch,
-                    y_batch,
-                    output_type=output_type,
-                    alphas=alphas,
-                    inference_config=self.inference_config_,
-                )
+                with self._oom_guidance():
+                    out = self.model_.predict_stats(
+                        X_batch,
+                        y_batch,
+                        output_type=output_type,
+                        alphas=alphas,
+                        inference_config=self.inference_config_,
+                    )
                 if isinstance(out, dict):
                     for key in output_type:
                         results[key].append(out[key].float().cpu().numpy())
@@ -622,13 +625,14 @@ class TabICLRegressor(RegressorMixin, TabICLBaseEstimator):
 
             X_batch = torch.from_numpy(X_batch).float().to(self.device_)
             with torch.no_grad():
-                out = self.model_.predict_stats_with_cache(
-                    X_test=X_batch,
-                    output_type=output_type,
-                    alphas=alphas,
-                    cache=cache_subset,
-                    inference_config=self.inference_config_,
-                )
+                with self._oom_guidance():
+                    out = self.model_.predict_stats_with_cache(
+                        X_test=X_batch,
+                        output_type=output_type,
+                        alphas=alphas,
+                        cache=cache_subset,
+                        inference_config=self.inference_config_,
+                    )
                 if isinstance(out, dict):
                     for key in output_type:
                         results[key].append(out[key].float().cpu().numpy())

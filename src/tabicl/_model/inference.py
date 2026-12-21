@@ -189,12 +189,11 @@ class OffloadMode(Enum):
     """Storage tier for intermediate results.
 
     ``None``, represented by an absent mode, keeps the output on the execution
-    device. ``CPU`` and ``CPU_NOPIN`` offload it to host memory, and ``DISK`` to
-    a file-backed memory mapping.
+    device. ``CPU`` offloads it to host memory and ``DISK`` to a file-backed
+    memory mapping.
     """
 
     CPU = auto()  # Offload to CPU memory
-    CPU_NOPIN = auto()  # Offload to CPU memory without pinning
     DISK = auto()  # Offload to disk via memory-mapped files
 
 
@@ -607,8 +606,6 @@ class InferenceManager:
       fits in device memory.
     - ``"cpu"``: Offload to CPU memory. Uses pinned memory for outputs smaller than
       ``max_pinned_memory_mb``, otherwise regular (swappable) memory.
-    - ``"cpu-nopin"``: Offload to CPU memory without pinning. Use on unified memory,
-      where a pinned buffer cannot be paged.
     - ``"disk"``: Offload to memory-mapped files. Lowest memory footprint, useful
       for very large outputs that exceed both GPU and CPU memory.
 
@@ -643,7 +640,7 @@ class InferenceManager:
     def configure(
         self,
         memory_budget_mb: float = 1024.0,
-        offload: Optional[Literal["cpu", "cpu-nopin", "disk"]] = None,
+        offload: Optional[Literal["cpu", "disk"]] = None,
         device: Optional[Union[str, torch.device]] = None,
         use_amp: bool = True,
         use_fa3: bool = True,
@@ -667,15 +664,13 @@ class InferenceManager:
         memory_budget_mb : float, default=1024.0
             Memory budget for auto-batching in MB.
 
-        offload : Optional[Literal["cpu", "cpu-nopin", "disk"]], default=None
+        offload : Optional[Literal["cpu", "disk"]], default=None
             Resolved storage tier for output tensors during inference: ``None``
             or one of the canonical tier names that :class:`MgrConfig` stores.
 
             - ``None``: No offloading. The output stays on the execution device.
             - ``"cpu"``: Offload to CPU memory. Uses pinned memory for outputs up
               to ``max_pinned_memory_mb``, regular (swappable) memory above that.
-            - ``"cpu-nopin"``: Offload to CPU memory without pinning. Use on unified
-              memory, where a pinned buffer cannot be paged.
             - ``"disk"``: Offload to a file-backed memory mapping. Requires
               ``disk_offload_dir``.
 
@@ -751,8 +746,8 @@ class InferenceManager:
         self.use_async = bool(use_async)
         self.async_depth = max(1, int(async_depth))
 
-        # Computation and the on-device output target this device. The two CPU
-        # tiers put their output in host memory, pinned or not.
+        # Computation and the on-device output target this device. The CPU tier
+        # puts its output in host memory, pinned or not.
         self.exe_device = resolve_torch_device(device)
 
         self.offload_mode = self._normalize_offload(offload)
@@ -860,10 +855,15 @@ class InferenceManager:
                 1, seq_len, self.enc_name, include_inputs, in_dim
             )
             if smallest_mem > budget_mb:
+                # A whole-megabyte budget above the one-element estimate silences the warning,
+                # and rounding up keeps that true for a budget set to the printed number.
+                remedy_mb = math.ceil(smallest_mem)
                 warnings.warn(
                     f"Batch memory budget for '{self.enc_name}' is {budget_mb:.0f}MB, but one "
-                    f"element with seq_len={seq_len} needs an estimated {smallest_mem:.0f}MB: the "
-                    f"real footprint will exceed the target budget and inference may run out of memory.",
+                    f"element with seq_len={seq_len} needs an estimated {smallest_mem:.0f}MB, so "
+                    f"the real footprint will exceed the target budget and inference may run out of "
+                    f"memory. Set memory_budget_mb to a value greater than {remedy_mb} to silence "
+                    f"this warning.",
                     RuntimeWarning,
                     stacklevel=2,
                 )
@@ -891,9 +891,9 @@ class InferenceManager:
             out = torch.empty(shape, dtype=dtype, device=self.exe_device)
             return out, info
 
-        if mode in (OffloadMode.CPU, OffloadMode.CPU_NOPIN):
-            use_pinned = mode == OffloadMode.CPU and output_mb <= self.max_pinned_memory_mb
-            if self.verbose and mode == OffloadMode.CPU and not use_pinned:
+        if mode is OffloadMode.CPU:
+            use_pinned = output_mb <= self.max_pinned_memory_mb
+            if self.verbose and not use_pinned:
                 print(
                     f"  Using regular (non-pinned) CPU memory for {output_mb:.0f}MB output (max_pinned={self.max_pinned_memory_mb:.0f}MB)"
                 )
@@ -1022,7 +1022,6 @@ class InferenceManager:
 
             - ``None``: tensor on the execution device
             - ``"cpu"``: host tensor (pinned or regular)
-            - ``"cpu-nopin"``: host tensor, never pinned
             - ``"disk"``: host tensor backed by a memory-mapped file
         """
         if not self._is_configured:
@@ -1080,7 +1079,7 @@ class InferenceManager:
                 return None
             if mode is None:
                 return out
-            if mode in (OffloadMode.CPU, OffloadMode.CPU_NOPIN):
+            if mode is OffloadMode.CPU:
                 return out if self.exe_device.type == "cpu" else out.cpu()
             outputs, _ = self._allocate_output_buffer(mode, tuple(out.shape), input_dtype)
             outputs[...] = out
@@ -1097,7 +1096,7 @@ class InferenceManager:
         if (
             self.use_async
             and not discard_output
-            and mode in (OffloadMode.CPU, OffloadMode.CPU_NOPIN, OffloadMode.DISK)
+            and mode in (OffloadMode.CPU, OffloadMode.DISK)
             and self.exe_device.type != "cpu"
         ):
             async_copy = AsyncCopyManager(
