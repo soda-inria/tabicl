@@ -73,8 +73,19 @@ def test_offload_mode_defaults_to_none_and_deprecates_auto():
     assert config.offload is None
 
 
-def test_row_chunk_size_from_inference_config_dict():
+def test_row_chunk_size_from_inference_config_dict(monkeypatch):
     """``ROW_CHUNK_SIZE`` in the ``inference_config`` dict of an estimator reaches its inference configuration."""
+
+    class _StubModel:
+        max_classes = 10
+
+        def to(self, device):
+            return self
+
+    def _load_stub(self):
+        self.model_ = _StubModel()
+
+    monkeypatch.setattr(TabICLClassifier, "_load_model", _load_stub)
     X, y = make_classification(n_samples=20, n_features=5, random_state=0)
     clf = TabICLClassifier(n_estimators=2, inference_config={"ROW_CHUNK_SIZE": 7}, **model_path("classifier"))
     clf.fit(X, y)

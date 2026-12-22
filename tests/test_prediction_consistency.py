@@ -32,6 +32,13 @@ RTOL = 1e-4
 ATOL = 1e-4
 
 
+def _chunking_kwargs(row_chunk_size: int | None) -> dict:
+    """Estimator keyword arguments enabling row chunking when a chunk size is given."""
+    if row_chunk_size is None:
+        return {}
+    return {"inference_config": {"ROW_CHUNK_SIZE": row_chunk_size}}
+
+
 def _load_task(kind: str) -> tuple[pd.DataFrame, pd.DataFrame, np.ndarray]:
     paths = task_paths(kind)
     missing = [p for p in paths.values() if not os.path.exists(p)]
@@ -48,12 +55,18 @@ def _load_task(kind: str) -> tuple[pd.DataFrame, pd.DataFrame, np.ndarray]:
 
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("kind", ["binary", "multiclass"])
-def test_predict_proba_consistency(kind, device):
-    """Classification probabilities must match the stored golden snapshot."""
+@pytest.mark.parametrize("row_chunk_size", [None, 7])
+def test_predict_proba_consistency(kind, device, row_chunk_size):
+    """Classification probabilities match the stored golden snapshot with and without row chunking."""
     skip_if_device_unusable(device)
     X_train, X_test, y_train = _load_task(kind)
 
-    clf = TabICLClassifier(device=device, **ESTIMATOR_KWARGS, **model_path("classifier"))
+    clf = TabICLClassifier(
+        device=device,
+        **ESTIMATOR_KWARGS,
+        **model_path("classifier"),
+        **_chunking_kwargs(row_chunk_size),
+    )
     clf.fit(X_train, y_train)
     proba = clf.predict_proba(X_test)
 
@@ -70,12 +83,18 @@ def test_predict_proba_consistency(kind, device):
 
 
 @pytest.mark.parametrize("device", DEVICES)
-def test_predict_regression_consistency(device):
-    """Regression mean and quantile predictions must match the stored golden snapshots."""
+@pytest.mark.parametrize("row_chunk_size", [None, 7])
+def test_predict_regression_consistency(device, row_chunk_size):
+    """Regression mean and quantile predictions match the stored golden snapshots with and without row chunking."""
     skip_if_device_unusable(device)
     X_train, X_test, y_train = _load_task("regression")
 
-    reg = TabICLRegressor(device=device, **ESTIMATOR_KWARGS, **model_path("regressor"))
+    reg = TabICLRegressor(
+        device=device,
+        **ESTIMATOR_KWARGS,
+        **model_path("regressor"),
+        **_chunking_kwargs(row_chunk_size),
+    )
     reg.fit(X_train, y_train)
     preds = reg.predict(X_test, output_type=["mean", "quantiles"], alphas=QUANTILE_ALPHAS)
     mean_pred = preds["mean"]

@@ -322,26 +322,6 @@ def test_offload_defaults_to_none_and_deprecates_auto():
         assert MgrConfig(device="cuda", offload="auto").offload is None
 
 
-@pytest.mark.parametrize("device", DEVICES)
-def test_row_chunking_matches_unchunked(device):
-    """Embedding the rows in chunks of ``ROW_CHUNK_SIZE`` does not change the predictions."""
-    skip_if_device_unusable(device)
-    torch.manual_seed(0)
-    # With the default zero_init=True, every block of a new model is an identity.
-    model = TabICL(zero_init=False).eval().to(device)
-    X = torch.randn(1, 20, 5, device=device)
-    y_train = torch.randint(0, 3, (1, 15), device=device).float()
-
-    mgr = {"device": device, "use_amp": False}
-    config = InferenceConfig(COL_CONFIG=mgr, ROW_CONFIG=mgr, ICL_CONFIG=mgr)
-    chunked = InferenceConfig(COL_CONFIG=mgr, ROW_CONFIG=mgr, ICL_CONFIG=mgr, ROW_CHUNK_SIZE=7)
-    with torch.no_grad():
-        expected = model(X, y_train, inference_config=config)
-        out = model(X, y_train, inference_config=chunked)
-
-    torch.testing.assert_close(out, expected)
-
-
 def test_row_chunking_limits_rows_per_pass(monkeypatch):
     """With ``ROW_CHUNK_SIZE``, the row interaction gets column embeddings for that many rows at most.
 
@@ -365,25 +345,6 @@ def test_row_chunking_limits_rows_per_pass(monkeypatch):
         model.forward_with_cache(X_train=X[:, :15], y_train=y_train, X_test=X[:, 15:], inference_config=config)
 
     assert n_rows == [7, 7, 6, 7, 7, 6]
-
-
-@pytest.mark.parametrize("device", DEVICES)
-def test_row_chunking_with_amp(device):
-    """Row chunking also works under automatic mixed precision, up to its rounding."""
-    skip_if_device_unusable(device)
-    torch.manual_seed(0)
-    model = TabICL(zero_init=False).eval().to(device)
-    X = torch.randn(1, 20, 5, device=device)
-    y_train = torch.randint(0, 3, (1, 15), device=device).float()
-
-    mgr = {"device": device, "use_amp": True}
-    config = InferenceConfig(COL_CONFIG=mgr, ROW_CONFIG=mgr, ICL_CONFIG=mgr)
-    chunked = InferenceConfig(COL_CONFIG=mgr, ROW_CONFIG=mgr, ICL_CONFIG=mgr, ROW_CHUNK_SIZE=7)
-    with torch.no_grad():
-        expected = model(X, y_train, inference_config=config)
-        out = model(X, y_train, inference_config=chunked)
-
-    torch.testing.assert_close(out, expected, atol=5e-3, rtol=0)
 
 
 @pytest.mark.parametrize("device", DEVICES)
