@@ -443,11 +443,15 @@ class TabICL(nn.Module):
             del embeddings
             return chunk_repr
 
-        def embed_chunk(start: int, end: int, y_chunk: Optional[Tensor], out: Tensor) -> None:
-            out[:, start:end] = chunk_representations(start, end, y_chunk)
-
         # The first chunk fixes the batch size and dtype of the full output.
         first_end = min(row_chunk_size, train_size) if train_size > 0 else min(row_chunk_size, T)
+        if inference_config.ROW_CONFIG.get("verbose", False):
+            num_chunks = (
+                1
+                + len(range(first_end, train_size, row_chunk_size))
+                + len(range(max(first_end, train_size), T, row_chunk_size))
+            )
+            print(f"Row chunks: chunk size {row_chunk_size}, {num_chunks} chunks over {T} rows")
         first_repr = chunk_representations(0, first_end, y_train[:, :first_end] if train_size > 0 else None)
         representations = self.row_interactor.allocate_representations(
             first_repr.shape[0], T, first_repr.dtype, mgr_config=inference_config.ROW_CONFIG
@@ -457,10 +461,10 @@ class TabICL(nn.Module):
 
         for start in range(first_end, train_size, row_chunk_size):
             end = min(start + row_chunk_size, train_size)
-            embed_chunk(start, end, y_train[:, start:end], representations)
+            representations[:, start:end] = chunk_representations(start, end, y_train[:, start:end])
         for start in range(max(first_end, train_size), T, row_chunk_size):
             end = min(start + row_chunk_size, T)
-            embed_chunk(start, end, None, representations)
+            representations[:, start:end] = chunk_representations(start, end, None)
 
         return representations
 

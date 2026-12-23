@@ -937,13 +937,10 @@ class ColEmbedding(nn.Module):
             if self.target_aware and self.max_classes > 0:
                 num_classes = int(y_train.max().item()) + 1
                 if isinstance(col_cache, MixedRadixColCache):
-                    # The chunked path supplies the per-digit caches when it
-                    # needs mixed-radix ensembling.
-                    if num_classes > self.max_classes and not self.mixed_radix_ensemble:
-                        raise ValueError(
-                            f"Number of classes ({num_classes}) exceeds max_classes ({self.max_classes}). "
-                            f"Set mixed_radix_ensemble=True to enable mixed-radix ensembling."
-                        )
+                    assert self.mixed_radix_ensemble, (
+                        "The chunked path builds a mixed-radix cache only when mixed-radix "
+                        "ensembling is enabled."
+                    )
                 elif num_classes > self.max_classes:
                     raise ValueError(
                         f"KV caching is not supported for classification with more classes "
