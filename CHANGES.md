@@ -64,6 +64,13 @@ Inference config details
   `DeprecationWarning` and discards the value. The next release will remove the
   options and will reject a configuration that sets one.
 
+Bug fixes
+---------
+
+- Fix `TabICLForecaster` using covariates that are present in only one of the context and future
+  data. Such columns are now dropped, as documented. ([PR#213](https://github.com/soda-inria/tabicl/pull/213))
+
+
 2.2.1
 =====
 
