@@ -10,10 +10,11 @@ from tests.torch_devices_helpers import DEVICES, skip_if_device_unusable
 
 
 @pytest.mark.parametrize("device", DEVICES)
-@pytest.mark.parametrize("kv_cache, row_chunk_size", [("kv", None), ("repr", None), ("kv", 7)])
-def test_classifier_kv_cache(device, kv_cache, row_chunk_size):
+@pytest.mark.parametrize("kv_cache, memory_profile", [("kv", None), ("repr", None), ("kv", "low")])
+def test_classifier_kv_cache(device, kv_cache, memory_profile, monkeypatch):
     """Predictions with kv cache, with and without row chunking, should match predictions without cache."""
     skip_if_device_unusable(device)
+    monkeypatch.setattr(TabICL, "_derive_row_chunk_size", lambda self, X, cfg: 7)
     X, y = make_classification(n_samples=50, n_features=5, random_state=42)
     X_train, X_test = X[:40], X[40:]
     y_train = y[:40]
@@ -21,7 +22,7 @@ def test_classifier_kv_cache(device, kv_cache, row_chunk_size):
     clf.fit(X_train, y_train)
     pred_no_cache = clf.predict_proba(X_test)
 
-    chunking = {} if row_chunk_size is None else {"inference_config": {"ROW_CHUNK_SIZE": row_chunk_size}}
+    chunking = {} if memory_profile is None else {"inference_config": {"MEMORY_PROFILE": "low"}}
     clf_cached = TabICLClassifier(n_estimators=2, device=device, kv_cache=kv_cache, **chunking)
     clf_cached.fit(X_train, y_train)
     pred_cached = clf_cached.predict_proba(X_test)

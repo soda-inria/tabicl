@@ -323,9 +323,10 @@ def test_offload_defaults_to_none_and_deprecates_auto():
 
 
 def test_row_chunking_limits_rows_per_pass(monkeypatch):
-    """With ``ROW_CHUNK_SIZE``, the row interaction gets column embeddings for that many rows at most.
+    """With ``memory_profile="low"``, the row interaction gets column embeddings for a chunk of rows at most.
 
-    Checked for the forward pass without and with a cache.
+    Chunks follow the train/test split: the training rows come first, then the
+    test rows. Checked for the forward pass without and with a cache.
     """
     model = TabICL().eval()
     X = torch.randn(1, 20, 5)
@@ -338,17 +339,50 @@ def test_row_chunking_limits_rows_per_pass(monkeypatch):
         return forward(embeddings, **kwargs)
 
     monkeypatch.setattr(model.row_interactor, "forward", record_rows)
+    monkeypatch.setattr(TabICL, "_derive_row_chunk_size", lambda self, X, cfg: 7)
     mgr = {"device": "cpu", "use_amp": False}
-    config = InferenceConfig(COL_CONFIG=mgr, ROW_CONFIG=mgr, ICL_CONFIG=mgr, ROW_CHUNK_SIZE=7)
+    config = InferenceConfig(COL_CONFIG=mgr, ROW_CONFIG=mgr, ICL_CONFIG=mgr, MEMORY_PROFILE="low")
     with torch.no_grad():
         model(X, y_train, inference_config=config)
         model.forward_with_cache(X_train=X[:, :15], y_train=y_train, X_test=X[:, 15:], inference_config=config)
 
-    assert n_rows == [7, 7, 6, 7, 7, 6]
+    # Training rows 15 in chunks 7, 7, 1; test rows 5 in one chunk; two passes.
+    assert n_rows == [7, 7, 1, 5, 7, 7, 1, 5]
+
+
+def test_derive_row_chunk_size_fits_both_passes():
+    """The derived chunk is the tighter of the column-pass and row-pass limits and shrinks with the budget."""
+    model = TabICL().eval()
+    X = torch.randn(1, 50, 40)
+    config = InferenceConfig()
+    chunk = model._derive_row_chunk_size(X, config)
+    assert chunk >= 1
+    assert chunk >= X.shape[1]
+
+    col = model.col_embedder
+    S = X.shape[2] + col.reserve_cls_tokens
+    g = col.feature_group_size if col.feature_group else 1
+    target = config.ROW_CONFIG.memory_budget_mb
+    expected = min(
+        MemoryEstimator.estimate_max_seq_len(
+            batch_size=1 * S, target_memory=target, enc_name="tf_col", include_inputs=True, in_dim=g
+        ),
+        max(
+            1,
+            MemoryEstimator.estimate_batch_size(
+                seq_len=S, target_memory=target, enc_name="tf_row", include_inputs=True, in_dim=col.embed_dim
+            )
+            // 1,
+        ),
+    )
+    assert chunk == expected
+
+    smaller = model._derive_row_chunk_size(X, InferenceConfig(ROW_CONFIG={"memory_budget_mb": 128.0}))
+    assert 1 <= smaller <= chunk
 
 
 @pytest.mark.parametrize("device", DEVICES)
-def test_row_chunking_with_feature_shuffles(device):
+def test_row_chunking_with_feature_shuffles(device, monkeypatch):
     """Row chunking keeps the shortcut of models without feature grouping.
 
     Those embed the columns of the first table only and permute them for the
@@ -362,9 +396,10 @@ def test_row_chunking_with_feature_shuffles(device):
     X = torch.cat([X[:, :, shuffle] for shuffle in shuffles])
     y_train = torch.randint(0, 3, (1, 15), device=device).float().expand(2, -1)
 
+    monkeypatch.setattr(TabICL, "_derive_row_chunk_size", lambda self, X, cfg: 7)
     mgr = {"device": device, "use_amp": False}
     config = InferenceConfig(COL_CONFIG=mgr, ROW_CONFIG=mgr, ICL_CONFIG=mgr)
-    chunked = InferenceConfig(COL_CONFIG=mgr, ROW_CONFIG=mgr, ICL_CONFIG=mgr, ROW_CHUNK_SIZE=7)
+    chunked = InferenceConfig(COL_CONFIG=mgr, ROW_CONFIG=mgr, ICL_CONFIG=mgr, MEMORY_PROFILE="low")
     with torch.no_grad():
         expected = model(X, y_train, feature_shuffles=shuffles, inference_config=config)
         out = model(X, y_train, feature_shuffles=shuffles, inference_config=chunked)
@@ -373,8 +408,8 @@ def test_row_chunking_with_feature_shuffles(device):
 
 
 @pytest.mark.parametrize("n_classes, embed_with_test", [(3, True), (12, False)])
-def test_row_chunking_falls_back_to_unchunked(n_classes, embed_with_test):
-    """``ROW_CHUNK_SIZE`` is ignored when the rows cannot be embedded independently.
+def test_row_chunking_falls_back_to_unchunked(n_classes, embed_with_test, monkeypatch):
+    """``memory_profile="low"`` is ignored when the rows cannot be embedded independently.
 
     That is the case with ``embed_with_test=True`` and with more classes than
     ``max_classes``.
@@ -384,9 +419,10 @@ def test_row_chunking_falls_back_to_unchunked(n_classes, embed_with_test):
     X = torch.randn(1, 20, 5)
     y_train = (torch.arange(15) % n_classes).float()[None]
 
+    monkeypatch.setattr(TabICL, "_derive_row_chunk_size", lambda self, X, cfg: 7)
     mgr = {"device": "cpu", "use_amp": False}
     config = InferenceConfig(COL_CONFIG=mgr, ROW_CONFIG=mgr, ICL_CONFIG=mgr)
-    chunked = InferenceConfig(COL_CONFIG=mgr, ROW_CONFIG=mgr, ICL_CONFIG=mgr, ROW_CHUNK_SIZE=7)
+    chunked = InferenceConfig(COL_CONFIG=mgr, ROW_CONFIG=mgr, ICL_CONFIG=mgr, MEMORY_PROFILE="low")
     with torch.no_grad():
         expected = model(X, y_train, embed_with_test=embed_with_test, inference_config=config)
         out = model(X, y_train, embed_with_test=embed_with_test, inference_config=chunked)
@@ -395,7 +431,7 @@ def test_row_chunking_falls_back_to_unchunked(n_classes, embed_with_test):
 
 
 @pytest.mark.parametrize("device", DEVICES)
-def test_row_chunking_offloads_all_rows_at_once(device, tmp_path):
+def test_row_chunking_offloads_all_rows_at_once(device, tmp_path, monkeypatch):
     """With row chunking, only the row representations of all rows are offloaded.
 
     The column embeddings and row representations of a chunk stay on the
@@ -407,17 +443,18 @@ def test_row_chunking_offloads_all_rows_at_once(device, tmp_path):
     X = torch.randn(1, 20, 5, device=device)
     y_train = torch.randint(0, 3, (1, 15), device=device).float()
 
+    monkeypatch.setattr(TabICL, "_derive_row_chunk_size", lambda self, X, cfg: 7)
     mgr = {"device": device, "use_amp": False}
     disk = {**mgr, "offload": "disk", "disk_offload_dir": str(tmp_path), "disk_cleanup": False}
-    config = InferenceConfig(COL_CONFIG=disk, ROW_CONFIG=disk, ICL_CONFIG=mgr, ROW_CHUNK_SIZE=7)
+    config = InferenceConfig(COL_CONFIG=disk, ROW_CONFIG=disk, ICL_CONFIG=mgr, MEMORY_PROFILE="low")
     with torch.no_grad():
         model(X, y_train, inference_config=config)
 
-    # One memory-mapped file for the three chunks
+    # One memory-mapped file for the four chunks
     assert len(list(tmp_path.iterdir())) == 1
 
 
-def test_row_chunk_size_is_validated():
-    """``ROW_CHUNK_SIZE`` must be None or a positive integer."""
-    with pytest.raises(ValueError, match="ROW_CHUNK_SIZE"):
-        InferenceConfig(ROW_CHUNK_SIZE=0)
+def test_memory_profile_is_validated():
+    """``MEMORY_PROFILE`` must be 'normal' or 'low'."""
+    with pytest.raises(ValueError, match="MEMORY_PROFILE"):
+        InferenceConfig(MEMORY_PROFILE="fast")

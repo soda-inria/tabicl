@@ -190,6 +190,16 @@ class TabICLClassifier(ClassifierMixin, TabICLBaseEstimator):
         inference, not their outputs. Those can be moved to another storage with
         ``offload_mode``, taking further pressure off device memory.
 
+    memory_profile : {"normal", "low"}, default="normal"
+        Compute-time and peak-memory trade-off of the inference passes.
+        "normal" processes all rows in a single pass. "low" processes the
+        rows in chunks whose size ``memory_budget_mb`` determines, training
+        rows first, which lowers peak memory on large tables and costs
+        roughly 50% more compute time across the three inference stages.
+        Predictions are the same up to rounding. Rows run in a single pass
+        when ``embed_with_test=True`` or when the number of classes exceeds
+        the model's ``max_classes``.
+
     offload_mode : Optional[str], default=None
         Storage tier for column-wise embedding outputs during inference.
         Column-wise embedding produces a large tensor of shape
@@ -235,21 +245,23 @@ class TabICLClassifier(ClassifierMixin, TabICLBaseEstimator):
 
         When None (default):
             - A new InferenceConfig object is created with default settings
-            - The ``device``, ``use_amp``, ``use_fa3``, ``memory_budget_mb``, ``offload_mode``, ``disk_offload_dir``, and ``verbose``
-              parameters from the class initialization are applied to the relevant components
+            - The ``device``, ``use_amp``, ``use_fa3``, ``memory_budget_mb``, ``memory_profile``, ``offload_mode``,
+              ``disk_offload_dir``, and ``verbose`` parameters from the class initialization are applied to the
+              relevant components
 
-        When Dict with allowed top-level keys "COL_CONFIG", "ROW_CONFIG", "ICL_CONFIG", "ROW_CHUNK_SIZE":
+        When Dict with allowed top-level keys "COL_CONFIG", "ROW_CONFIG", "ICL_CONFIG", "MEMORY_PROFILE":
             - A new InferenceConfig object is created with default settings
             - Any values explicitly specified in the dictionary will override default defaults
-            - ``ROW_CHUNK_SIZE`` (int) embeds the table in chunks of that many rows to lower
-              peak memory, see :class:`~tabicl._model.inference_config.InferenceConfig`
-            - ``device``, ``use_amp``, ``use_fa3``, ``memory_budget_mb``, ``offload_mode``, ``disk_offload_dir``, and ``verbose``
-              from the class initialization are used if they are not specified in the dictionary
+            - ``MEMORY_PROFILE`` ("normal" or "low") processes the rows in chunks when "low",
+              see :class:`~tabicl._model.inference_config.InferenceConfig`
+            - ``device``, ``use_amp``, ``use_fa3``, ``memory_budget_mb``, ``memory_profile``, ``offload_mode``,
+              ``disk_offload_dir``, and ``verbose`` from the class initialization are used if they are not
+              specified in the dictionary
 
         When InferenceConfig:
             - The provided InferenceConfig object is used directly without modification
-            - ``device``, ``use_amp``, ``use_fa3``, ``memory_budget_mb``, ``offload_mode``, ``disk_offload_dir``, and ``verbose``
-              from the class initialization are ignored
+            - ``device``, ``use_amp``, ``use_fa3``, ``memory_budget_mb``, ``memory_profile``, ``offload_mode``,
+              ``disk_offload_dir``, and ``verbose`` from the class initialization are ignored
             - All settings must be explicitly defined in the provided InferenceConfig object
 
     Attributes
@@ -324,6 +336,7 @@ class TabICLClassifier(ClassifierMixin, TabICLBaseEstimator):
         use_amp: bool | str = "auto",
         use_fa3: bool | str = "auto",
         memory_budget_mb: int = 1024,
+        memory_profile: str = "normal",
         offload_mode: Optional[str] = None,
         disk_offload_dir: Optional[str] = None,
         random_state: int | None = 42,
@@ -331,6 +344,8 @@ class TabICLClassifier(ClassifierMixin, TabICLBaseEstimator):
         verbose: bool = False,
         inference_config: Optional[InferenceConfig | Dict] = None,
     ):
+        if memory_profile not in ("normal", "low"):
+            raise ValueError(f"memory_profile must be 'normal' or 'low', got {memory_profile!r}")
         self.n_estimators = n_estimators
         self.norm_methods = norm_methods
         self.feat_shuffle_method = feat_shuffle_method
@@ -348,6 +363,7 @@ class TabICLClassifier(ClassifierMixin, TabICLBaseEstimator):
         self.use_amp = use_amp
         self.use_fa3 = use_fa3
         self.memory_budget_mb = memory_budget_mb
+        self.memory_profile = memory_profile
         self.offload_mode = offload_mode
         self.disk_offload_dir = disk_offload_dir
         self.n_jobs = n_jobs

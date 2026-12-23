@@ -172,6 +172,7 @@ class TabICLBaseEstimator(BaseEstimator):
         use_amp, use_fa3 = self._resolve_amp_fa3()
 
         init_config = {
+            "MEMORY_PROFILE": self.memory_profile,
             "COL_CONFIG": {
                 "device": self.device_,
                 "use_amp": use_amp,
@@ -202,7 +203,7 @@ class TabICLBaseEstimator(BaseEstimator):
         elif isinstance(self.inference_config, dict):
             self.inference_config_ = InferenceConfig()
             for key, value in self.inference_config.items():
-                if key in init_config:
+                if isinstance(init_config.get(key), dict):
                     init_config[key].update(value)
                 else:
                     init_config[key] = value

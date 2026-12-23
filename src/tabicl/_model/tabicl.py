@@ -9,6 +9,7 @@ from .interaction import RowInteraction
 from .learning import ICLearning
 from .quantile_dist import QuantileToDistribution
 from .kv_cache import KVCache, TabICLCache
+from .inference import MemoryEstimator
 from .inference_config import InferenceConfig, MgrConfig
 
 
@@ -370,8 +371,9 @@ class TabICL(nn.Module):
         """Column-wise embedding -> row-wise interaction, a chunk of rows at a time.
 
         The column embeddings of shape (B, T, H+C, E) then only exist for
-        ``row_chunk_size`` rows. If ``col_cache`` is empty, it is first filled
-        from the training rows.
+        ``row_chunk_size`` rows. Training rows come first, in chunks that end
+        at the train/test split, then the test rows. ``col_cache`` holds the
+        column embeddings of the training rows.
 
         Parameters
         ----------
@@ -379,7 +381,7 @@ class TabICL(nn.Module):
             Input tensor of shape (B, T, H), training rows first.
 
         col_cache : KVCache
-            Cache of the column-wise embedding. Filling it requires ``y_train``.
+            Populated cache of the column-wise embedding.
 
         row_chunk_size : int
             Maximum number of rows embedded at once.
@@ -390,7 +392,6 @@ class TabICL(nn.Module):
 
         feature_shuffles : Optional[List[List[int]]], default=None
             Feature shuffle patterns of the tables in ``X``, see ``forward``.
-            Only with an empty ``col_cache``.
 
         inference_config : Optional[InferenceConfig], default=None
             Inference configuration.
@@ -403,6 +404,8 @@ class TabICL(nn.Module):
         if inference_config is None:
             inference_config = InferenceConfig()
 
+        assert col_cache.is_populated(), "The column embedding cache must be populated before chunking."
+
         T = X.shape[1]
         if feature_shuffles is not None and not self.col_embedder.feature_group:
             # The columns of the first table are embedded and permuted for the others
@@ -412,27 +415,14 @@ class TabICL(nn.Module):
             feature_shuffles = None
 
         n_labeled = 0 if y_train is None else y_train.shape[1]
-        if not col_cache.is_populated():
-            assert y_train is not None, "y_train is required to populate the column embedding cache."
-            self.col_embedder.forward_with_cache(
-                X[:, :n_labeled],
-                col_cache=col_cache,
-                y_train=y_train,
-                store_cache=True,
-                use_cache=False,
-                mgr_config=inference_config.COL_CONFIG,
-                discard_output=True,
-            )
-
         # The outputs of a chunk stay on the execution device. Only the
         # representations of all rows go to the storage tier of ROW_CONFIG.
         col_chunk_config = MgrConfig(**inference_config.COL_CONFIG).update({"offload": None})
         row_chunk_config = MgrConfig(**inference_config.ROW_CONFIG).update({"offload": None})
         representations = None
-        for start in range(0, T, row_chunk_size):
-            end = min(start + row_chunk_size, T)
-            # Labels of the training rows in the chunk
-            y_chunk = y_train[:, start : min(end, n_labeled)] if start < n_labeled else None
+
+        def embed_chunk(start: int, end: int, y_chunk: Optional[Tensor]) -> None:
+            nonlocal representations
             embeddings = self.col_embedder.forward_with_cache(
                 X[:, start:end],
                 col_cache=col_cache,
@@ -452,9 +442,80 @@ class TabICL(nn.Module):
                     chunk_repr.shape[0], T, chunk_repr.dtype, mgr_config=inference_config.ROW_CONFIG
                 )
             representations[:, start:end] = chunk_repr
-            del chunk_repr
+
+        for start in range(0, n_labeled, row_chunk_size):
+            end = min(start + row_chunk_size, n_labeled)
+            embed_chunk(start, end, y_train[:, start:end])
+        for start in range(n_labeled, T, row_chunk_size):
+            end = min(start + row_chunk_size, T)
+            embed_chunk(start, end, None)
 
         return representations
+
+    def _fill_col_cache(
+        self,
+        X: Tensor,
+        y_train: Optional[Tensor],
+        feature_shuffles: Optional[List[List[int]]],
+        col_cache: KVCache,
+        inference_config: InferenceConfig,
+    ) -> None:
+        """Fill ``col_cache`` from the training rows.
+
+        A populated cache is left unchanged. With feature shuffles on a model
+        without feature grouping, only the columns of the first table are
+        embedded and permuted for the others.
+        """
+        if feature_shuffles is not None and not self.col_embedder.feature_group:
+            X = X[:1]
+            y_train = y_train[:1] if y_train is not None else None
+
+        if col_cache.is_populated():
+            return
+        assert y_train is not None, "y_train is required to populate the column embedding cache."
+        n_labeled = y_train.shape[1]
+        self.col_embedder.forward_with_cache(
+            X[:, :n_labeled],
+            col_cache=col_cache,
+            y_train=y_train,
+            store_cache=True,
+            use_cache=False,
+            mgr_config=inference_config.COL_CONFIG,
+            discard_output=True,
+        )
+
+    def _derive_row_chunk_size(self, X: Tensor, inference_config: InferenceConfig) -> int:
+        """Largest row chunk whose estimated peak memory fits ``memory_budget_mb``.
+
+        Each chunk runs the column-module pass on an input of batch ``B * S``
+        and sequence length ``chunk``, and the row-module pass on an input of
+        batch ``B * chunk`` and sequence length ``S``, where ``B`` is the
+        number of tables and ``S`` the number of tokens per row. The chunk is
+        the smaller of the two inverted estimates.
+        """
+        B, _, H = X.shape
+        col_embedder = self.col_embedder
+        S = H + col_embedder.reserve_cls_tokens
+        g = col_embedder.feature_group_size if col_embedder.feature_group else 1
+        E = col_embedder.embed_dim
+        target = inference_config.ROW_CONFIG.memory_budget_mb
+
+        chunk_col = MemoryEstimator.estimate_max_seq_len(
+            batch_size=B * S,
+            target_memory=target,
+            enc_name="tf_col",
+            include_inputs=True,
+            in_dim=g,
+        )
+        bs_row = MemoryEstimator.estimate_batch_size(
+            seq_len=S,
+            target_memory=target,
+            enc_name="tf_row",
+            include_inputs=True,
+            in_dim=E,
+        )
+        chunk_row = max(1, bs_row // B)
+        return max(1, min(chunk_col, chunk_row))
 
     def _can_chunk_rows(self, y_train: Tensor, embed_with_test: bool = False) -> bool:
         """Whether the rows of this input can be embedded independently of each other.
@@ -529,11 +590,17 @@ class TabICL(nn.Module):
             inference_config = InferenceConfig()
 
         # Column-wise embedding -> Row-wise interaction
-        row_chunk_size = inference_config.ROW_CHUNK_SIZE
+        row_chunk_size = (
+            self._derive_row_chunk_size(X, inference_config)
+            if inference_config.MEMORY_PROFILE == "low"
+            else None
+        )
         if row_chunk_size is not None and X.shape[1] > row_chunk_size and self._can_chunk_rows(y_train, embed_with_test):
+            col_cache = KVCache()
+            self._fill_col_cache(X, y_train, feature_shuffles, col_cache, inference_config)
             representations = self._embed_rows_chunked(
                 X,
-                col_cache=KVCache(),
+                col_cache=col_cache,
                 row_chunk_size=row_chunk_size,
                 y_train=y_train,
                 feature_shuffles=feature_shuffles,
@@ -863,9 +930,14 @@ class TabICL(nn.Module):
             y_train = None
 
         # Column-wise embedding with cache support -> Row-wise interaction
-        row_chunk_size = inference_config.ROW_CHUNK_SIZE
+        row_chunk_size = (
+            self._derive_row_chunk_size(X, inference_config)
+            if inference_config.MEMORY_PROFILE == "low"
+            else None
+        )
         if row_chunk_size is not None and X.shape[1] > row_chunk_size:
             # Mixed-radix ensembling, which cannot be chunked, is rejected by caching anyway
+            self._fill_col_cache(X, y_train, None, self._cache.col_cache, inference_config)
             representations = self._embed_rows_chunked(
                 X,
                 col_cache=self._cache.col_cache,

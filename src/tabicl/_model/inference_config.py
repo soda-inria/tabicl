@@ -3,7 +3,7 @@ from __future__ import annotations
 import sys
 import warnings
 from dataclasses import dataclass
-from typing import Dict, Optional
+from typing import Dict, Literal, Optional
 
 import torch
 
@@ -374,22 +374,21 @@ class InferenceConfig:
 
     Attributes
     ----------
-    ROW_CHUNK_SIZE : Optional[int], default=None
-        If set, the column-wise embedding and the row-wise interaction run on
-        this many rows at a time, which lowers peak memory on large tables.
-        Predictions are the same up to rounding. ``offload`` of ``COL_CONFIG``
-        is then not used. Rows are not chunked with ``embed_with_test=True``
-        or with more classes than the model supports. If None, all rows are
-        processed at once.
+    MEMORY_PROFILE : {"normal", "low"}, default="normal"
+        "low" runs the column-wise embedding and the row-wise interaction on
+        chunks of rows whose size ``memory_budget_mb`` determines, training
+        rows first. Peak memory on large tables drops and the inference
+        stages cost roughly 50% more compute time. Predictions are the same
+        up to rounding. "normal" processes all rows in a single pass.
     """
 
     COL_CONFIG: MgrConfig = None
     ROW_CONFIG: MgrConfig = None
     ICL_CONFIG: MgrConfig = None
-    ROW_CHUNK_SIZE: Optional[int] = None
+    MEMORY_PROFILE: Literal["normal", "low"] = "normal"
 
     def __post_init__(self):
-        self._validate_row_chunk_size(self.ROW_CHUNK_SIZE)
+        self._validate_memory_profile(self.MEMORY_PROFILE)
 
         if isinstance(self.COL_CONFIG, dict):
             self.COL_CONFIG = MgrConfig(**self.COL_CONFIG)
@@ -476,9 +475,9 @@ class InferenceConfig:
             raise TypeError(f"ICL_CONFIG must be a dict or MgrConfig, got {type(self.ICL_CONFIG)}")
 
     @staticmethod
-    def _validate_row_chunk_size(value):
-        if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 1):
-            raise ValueError(f"ROW_CHUNK_SIZE must be None or an integer >= 1, got {value!r}")
+    def _validate_memory_profile(value):
+        if value not in ("normal", "low"):
+            raise ValueError(f"MEMORY_PROFILE must be 'normal' or 'low', got {value!r}")
 
     def update_from_dict(self, config_dict: Dict[str, Dict]):
         """Update configurations from a dictionary.
@@ -488,7 +487,7 @@ class InferenceConfig:
         config_dict : Dict[str, Dict]
             Dictionary containing configuration updates for ``COL_CONFIG``,
             ``ROW_CONFIG``, and/or ``ICL_CONFIG``, and/or a new value for
-            ``ROW_CHUNK_SIZE``.
+            ``MEMORY_PROFILE``.
 
         Raises
         ------
@@ -496,13 +495,13 @@ class InferenceConfig:
             If dictionary contains keys other than the allowed configuration
             names.
         """
-        allowed_keys = {"COL_CONFIG", "ROW_CONFIG", "ICL_CONFIG", "ROW_CHUNK_SIZE"}
+        allowed_keys = {"COL_CONFIG", "ROW_CONFIG", "ICL_CONFIG", "MEMORY_PROFILE"}
         for key in config_dict:
             if key not in allowed_keys:
                 raise KeyError(f"Invalid config key: {key}. Allowed keys: {allowed_keys}")
 
-            if key == "ROW_CHUNK_SIZE":
-                self._validate_row_chunk_size(config_dict[key])
-                self.ROW_CHUNK_SIZE = config_dict[key]
+            if key == "MEMORY_PROFILE":
+                self._validate_memory_profile(config_dict[key])
+                self.MEMORY_PROFILE = config_dict[key]
             else:
                 getattr(self, key).update(config_dict[key])

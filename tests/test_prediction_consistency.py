@@ -17,6 +17,7 @@ import pytest
 
 from conftest import model_path
 from tabicl import TabICLClassifier, TabICLRegressor
+from tabicl._model.tabicl import TabICL
 from tests.generate_data_and_predictions import (
     ESTIMATOR_KWARGS,
     N_TEST,
@@ -32,11 +33,11 @@ RTOL = 1e-4
 ATOL = 1e-4
 
 
-def _chunking_kwargs(row_chunk_size: int | None) -> dict:
-    """Estimator keyword arguments enabling row chunking when a chunk size is given."""
-    if row_chunk_size is None:
+def _chunking_kwargs(memory_profile: str | None) -> dict:
+    """Estimator keyword arguments enabling row chunking when a memory profile is given."""
+    if memory_profile is None:
         return {}
-    return {"inference_config": {"ROW_CHUNK_SIZE": row_chunk_size}}
+    return {"inference_config": {"MEMORY_PROFILE": "low"}}
 
 
 def _load_task(kind: str) -> tuple[pd.DataFrame, pd.DataFrame, np.ndarray]:
@@ -55,17 +56,18 @@ def _load_task(kind: str) -> tuple[pd.DataFrame, pd.DataFrame, np.ndarray]:
 
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("kind", ["binary", "multiclass"])
-@pytest.mark.parametrize("row_chunk_size", [None, 7])
-def test_predict_proba_consistency(kind, device, row_chunk_size):
+@pytest.mark.parametrize("memory_profile", [None, "low"])
+def test_predict_proba_consistency(kind, device, memory_profile, monkeypatch):
     """Classification probabilities match the stored golden snapshot with and without row chunking."""
     skip_if_device_unusable(device)
+    monkeypatch.setattr(TabICL, "_derive_row_chunk_size", lambda self, X, cfg: 7)
     X_train, X_test, y_train = _load_task(kind)
 
     clf = TabICLClassifier(
         device=device,
         **ESTIMATOR_KWARGS,
         **model_path("classifier"),
-        **_chunking_kwargs(row_chunk_size),
+        **_chunking_kwargs(memory_profile),
     )
     clf.fit(X_train, y_train)
     proba = clf.predict_proba(X_test)
@@ -83,17 +85,18 @@ def test_predict_proba_consistency(kind, device, row_chunk_size):
 
 
 @pytest.mark.parametrize("device", DEVICES)
-@pytest.mark.parametrize("row_chunk_size", [None, 7])
-def test_predict_regression_consistency(device, row_chunk_size):
+@pytest.mark.parametrize("memory_profile", [None, "low"])
+def test_predict_regression_consistency(device, memory_profile, monkeypatch):
     """Regression mean and quantile predictions match the stored golden snapshots with and without row chunking."""
     skip_if_device_unusable(device)
+    monkeypatch.setattr(TabICL, "_derive_row_chunk_size", lambda self, X, cfg: 7)
     X_train, X_test, y_train = _load_task("regression")
 
     reg = TabICLRegressor(
         device=device,
         **ESTIMATOR_KWARGS,
         **model_path("regressor"),
-        **_chunking_kwargs(row_chunk_size),
+        **_chunking_kwargs(memory_profile),
     )
     reg.fit(X_train, y_train)
     preds = reg.predict(X_test, output_type=["mean", "quantiles"], alphas=QUANTILE_ALPHAS)
