@@ -201,7 +201,9 @@ class TabICLUnsupervised(BaseEstimator):
             Data to score.
 
         n_permutations : int, default=4
-            Number of random feature orderings to average over.
+            Number of random feature orderings to average over. For values of 2
+            or more, at most ``n_features`` orderings are used, since they are the
+            rows of a Latin square.
 
         Returns
         -------
@@ -219,7 +221,9 @@ class TabICLUnsupervised(BaseEstimator):
                 f"was fitted with {self.n_features_in_} features."
             )
         rng = np.random.default_rng(self.random_state)
-        permutations = Shuffler(self.n_features_in_, random_state=self.random_state).shuffle(n_permutations)
+        shuffler = Shuffler(self.n_features_in_, random_state=self.random_state)
+        # the "latin" method returns all rows of the square
+        permutations = shuffler.shuffle(n_permutations)[:n_permutations]
 
         log_densities = []
         for perm in permutations:
