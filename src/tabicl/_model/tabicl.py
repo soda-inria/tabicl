@@ -8,7 +8,7 @@ from .embedding import ColEmbedding
 from .interaction import RowInteraction
 from .learning import ICLearning
 from .quantile_dist import QuantileToDistribution
-from .kv_cache import KVCache, TabICLCache
+from .kv_cache import KVCache, MixedRadixColCache, TabICLCache
 from .inference import MemoryEstimator
 from .inference_config import InferenceConfig, MgrConfig
 
@@ -367,7 +367,7 @@ class TabICL(nn.Module):
     def _embed_rows_chunked(
         self,
         X: Tensor,
-        col_cache: KVCache,
+        col_cache: Union[KVCache, MixedRadixColCache],
         row_chunk_size: int,
         y_train: Optional[Tensor] = None,
         feature_shuffles: Optional[List[List[int]]] = None,
@@ -378,14 +378,16 @@ class TabICL(nn.Module):
         The column embeddings of shape (B, T, H+C, E) then only exist for
         ``row_chunk_size`` rows. Training rows come first, in chunks that end
         at the train/test split, then the test rows. ``col_cache`` holds the
-        column embeddings of the training rows.
+        column embeddings of the training rows; with more classes than
+        ``max_classes`` it is a ``MixedRadixColCache`` holding one column
+        cache per mixed-radix digit.
 
         Parameters
         ----------
         X : Tensor
             Input tensor of shape (B, T, H), training rows first.
 
-        col_cache : KVCache
+        col_cache : KVCache or MixedRadixColCache
             Populated cache of the column-wise embedding.
 
         row_chunk_size : int
@@ -530,14 +532,9 @@ class TabICL(nn.Module):
     def _can_chunk_rows(self, y_train: Tensor, embed_with_test: bool = False) -> bool:
         """Whether the rows of this input can be embedded independently of each other.
 
-        They cannot when the inducing points also attend to test rows, or with
-        more classes than ``max_classes``.
+        They cannot when the inducing points also attend to test rows.
         """
-        if embed_with_test:
-            return False
-        if self.col_embedder.target_aware and self.max_classes > 0:
-            return int(y_train.max().item()) + 1 <= self.max_classes
-        return True
+        return not embed_with_test
 
     def _inference_forward(
         self,
@@ -611,7 +608,16 @@ class TabICL(nn.Module):
             else None
         )
         if row_chunk_size is not None and X.shape[1] > row_chunk_size and self._can_chunk_rows(y_train, embed_with_test):
-            col_cache = KVCache()
+            if (
+                self.col_embedder.target_aware
+                and self.max_classes > 0
+                and int(y_train.max().item()) + 1 > self.max_classes
+            ):
+                num_classes = int(y_train.max().item()) + 1
+                bases = self.col_embedder._compute_mixed_radix_bases(num_classes)
+                col_cache = MixedRadixColCache(bases=bases, caches=[KVCache() for _ in bases])
+            else:
+                col_cache = KVCache()
             self._fill_col_cache(X, y_train, feature_shuffles, col_cache, inference_config)
             representations = self._embed_rows_chunked(
                 X,

@@ -10,7 +10,7 @@ import torch.nn.functional as F
 
 from .layers import SkippableLinear, OneHotAndLinear
 from .encoders import SetTransformer
-from .kv_cache import KVCache
+from .kv_cache import KVCache, MixedRadixColCache
 from .inference import InferenceManager
 from .inference_config import MgrConfig, InferenceConfig
 
@@ -755,10 +755,78 @@ class ColEmbedding(nn.Module):
 
         return embeddings  # (B, T, G+C, E)
 
+    def _compute_src_with_cache(
+        self,
+        src: Tensor,
+        col_cache: KVCache,
+        train_size: Optional[int],
+        y_train: Optional[Tensor],
+        use_cache: bool,
+        store_cache: bool,
+    ) -> Tensor:
+        """Run the column set transformer with a single K/V cache."""
+        if not self.target_aware:
+            return self.tf_col.forward_with_cache(
+                src, col_cache=col_cache, train_size=train_size, use_cache=use_cache, store_cache=store_cache
+            )
+
+        if store_cache:
+            assert y_train is not None, "y_train must be provided when target_aware=True and store_cache=True."
+
+        # Only labeled rows get a label embedding. The other rows see the
+        # labels through the cached K/V projections.
+        if y_train is not None:
+            if self.max_classes > 0:
+                y_emb = self.y_encoder(y_train.float())
+            else:
+                y_emb = self.y_encoder(y_train.unsqueeze(-1))
+            train_size = y_train.shape[-1]
+            src[..., :train_size, :] = src[..., :train_size, :] + y_emb
+
+        return self.tf_col.forward_with_cache(
+            src, col_cache=col_cache, train_size=train_size, use_cache=use_cache, store_cache=store_cache
+        )
+
+    def _compute_mixed_radix_src_with_cache(
+        self,
+        src: Tensor,
+        col_cache: MixedRadixColCache,
+        train_size: Optional[int],
+        y_train: Optional[Tensor],
+        use_cache: bool,
+        store_cache: bool,
+    ) -> Tensor:
+        """Average the per-digit column set transformer outputs.
+
+        Each digit queries its own column K/V cache with its own labels. The
+        returned value is the mean of the per-digit ``tf_col`` outputs, before
+        the affine step; the caller applies the affine transform once to that
+        mean, matching the unchunked mixed-radix path.
+        """
+        assert col_cache.bases, "MixedRadixColCache must carry its bases."
+        assert len(col_cache.caches) == len(col_cache.bases), "MixedRadixColCache needs one cache per digit."
+
+        src_accum = None
+        for digit_idx, digit_cache in enumerate(col_cache.caches):
+            y_digit = (
+                self._extract_mixed_radix_digit(y_train, digit_idx, col_cache.bases) if y_train is not None else None
+            )
+            digit_src = self._compute_src_with_cache(
+                src.clone() if y_digit is not None else src,
+                digit_cache,
+                train_size=train_size,
+                y_train=y_digit,
+                use_cache=use_cache,
+                store_cache=store_cache,
+            )
+            src_accum = digit_src if src_accum is None else src_accum + digit_src
+
+        return src_accum / len(col_cache.bases)
+
     def _compute_embeddings_with_cache(
         self,
         features: Tensor,
-        col_cache: KVCache,
+        col_cache: Union[KVCache, MixedRadixColCache],
         train_size: Optional[int] = None,
         y_train: Optional[Tensor] = None,
         use_cache: bool = False,
@@ -771,8 +839,11 @@ class ColEmbedding(nn.Module):
         features : Tensor
             Input features of shape (..., T, in_dim).
 
-        col_cache : KVCache
-            Cache object for storing/retrieving ISAB K/V projections.
+        col_cache : KVCache or MixedRadixColCache
+            Cache object for storing/retrieving ISAB K/V projections. A
+            ``MixedRadixColCache`` holds one cache per mixed-radix digit and
+            averages the per-digit set transformer outputs before the affine
+            step.
 
         train_size : Optional[int], default=None
             Position to split the input into training and test data.
@@ -795,27 +866,12 @@ class ColEmbedding(nn.Module):
         """
         src = self.in_linear(features)
 
-        if not self.target_aware:
-            src = self.tf_col.forward_with_cache(
-                src, col_cache=col_cache, train_size=train_size, use_cache=use_cache, store_cache=store_cache
+        if isinstance(col_cache, MixedRadixColCache):
+            src = self._compute_mixed_radix_src_with_cache(
+                src, col_cache, train_size, y_train, use_cache, store_cache
             )
         else:
-            if store_cache:
-                assert y_train is not None, "y_train must be provided when target_aware=True and store_cache=True."
-
-            # Only labeled rows get a label embedding. The other rows see the
-            # labels through the cached K/V projections.
-            if y_train is not None:
-                if self.max_classes > 0:
-                    y_emb = self.y_encoder(y_train.float())
-                else:
-                    y_emb = self.y_encoder(y_train.unsqueeze(-1))
-                train_size = y_train.shape[-1]
-                src[..., :train_size, :] = src[..., :train_size, :] + y_emb
-
-            src = self.tf_col.forward_with_cache(
-                src, col_cache=col_cache, train_size=train_size, use_cache=use_cache, store_cache=store_cache
-            )
+            src = self._compute_src_with_cache(src, col_cache, train_size, y_train, use_cache, store_cache)
 
         if self.affine:
             weights = self.ln_w(self.out_w(src))
@@ -829,7 +885,7 @@ class ColEmbedding(nn.Module):
     def forward_with_cache(
         self,
         X: Tensor,
-        col_cache: KVCache,
+        col_cache: Union[KVCache, MixedRadixColCache],
         y_train: Optional[Tensor] = None,
         use_cache: bool = False,
         store_cache: bool = True,
@@ -843,8 +899,11 @@ class ColEmbedding(nn.Module):
         X : Tensor
             Input tensor of shape (B, T, H).
 
-        col_cache : KVCache
-            Cache object for storing/retrieving ISAB K/V projections.
+        col_cache : KVCache or MixedRadixColCache
+            Cache object for storing/retrieving ISAB K/V projections. A
+            ``MixedRadixColCache`` holds one cache per mixed-radix digit; a
+            store pass fills every digit cache, and a use pass averages the
+            per-digit set transformer outputs before the affine step.
 
         y_train : Optional[Tensor], default=None
             Target values of shape (B, train_size) for the first ``train_size``
@@ -876,10 +935,17 @@ class ColEmbedding(nn.Module):
 
         if store_cache:
             assert y_train is not None, "y_train must be provided when store_cache=True"
-            # many-class classification is not supported with caching
             if self.target_aware and self.max_classes > 0:
                 num_classes = int(y_train.max().item()) + 1
-                if num_classes > self.max_classes:
+                if isinstance(col_cache, MixedRadixColCache):
+                    # The chunked path supplies the per-digit caches when it
+                    # needs mixed-radix ensembling.
+                    if num_classes > self.max_classes and not self.mixed_radix_ensemble:
+                        raise ValueError(
+                            f"Number of classes ({num_classes}) exceeds max_classes ({self.max_classes}). "
+                            f"Set mixed_radix_ensemble=True to enable mixed-radix ensembling."
+                        )
+                elif num_classes > self.max_classes:
                     raise ValueError(
                         f"KV caching is not supported for classification with more classes "
                         f"({num_classes}) than max_classes ({self.max_classes}). Mixed-radix ensemble "

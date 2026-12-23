@@ -196,6 +196,55 @@ class KVCache:
 
 
 @dataclass
+class MixedRadixColCache:
+    """Column K/V cache with one entry per mixed-radix digit.
+
+    For classification with more classes than ``max_classes``, the labels are
+    decomposed into digits and each digit gets its own column K/V cache. The
+    digit bases are computed from the training labels when the cache is
+    filled, so row chunks that only see a subset of the classes reuse the
+    same decomposition.
+
+    Attributes
+    ----------
+    bases : List[int]
+        Balanced mixed-radix bases, one per digit.
+
+    caches : List[KVCache]
+        One column K/V cache per digit, in the order of ``bases``.
+    """
+
+    bases: List[int] = field(default_factory=list)
+    caches: List[KVCache] = field(default_factory=list)
+
+    def is_populated(self) -> bool:
+        """Check whether every digit cache holds valid entries."""
+        return bool(self.bases) and all(cache.is_populated() for cache in self.caches)
+
+    def __getitem__(self, indices) -> MixedRadixColCache:
+        """Slice every digit cache along the batch dimensions."""
+        return MixedRadixColCache(bases=list(self.bases), caches=[cache[indices] for cache in self.caches])
+
+    def __setitem__(self, indices, other: MixedRadixColCache):
+        """Write batch-sliced digit caches into this pre-allocated cache."""
+        for target, other_cache in zip(self.caches, other.caches):
+            target[indices] = other_cache
+
+    def to(self, device, dtype=None) -> MixedRadixColCache:
+        """Move every digit cache to the given device and optionally cast dtype."""
+        return MixedRadixColCache(
+            bases=list(self.bases),
+            caches=[cache.to(device, dtype=dtype) for cache in self.caches],
+        )
+
+    def preallocate(self, reference: MixedRadixColCache, batch_shape: tuple, device="cpu", dtype=None):
+        """Pre-allocate entries in every digit cache from a reference wrapper."""
+        assert len(self.caches) == len(reference.caches), "MixedRadixColCache digit counts differ."
+        for target, ref_cache in zip(self.caches, reference.caches):
+            target.preallocate(ref_cache, batch_shape, device=device, dtype=dtype)
+
+
+@dataclass
 class TabICLCache:
     """Top-level cache container for the entire TabICL model.
 

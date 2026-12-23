@@ -21,7 +21,7 @@ from tabicl._model.inference import (
     devices_match,
 )
 from tabicl._model.inference_config import InferenceConfig, MgrConfig
-from tabicl._model.kv_cache import KVCache, KVCacheEntry
+from tabicl._model.kv_cache import KVCache, KVCacheEntry, MixedRadixColCache
 from tabicl._model.tabicl import TabICL
 from tests.torch_devices_helpers import DEVICES, skip_if_device_unusable
 
@@ -292,6 +292,17 @@ def test_mps_auto_batch_uses_memory_estimate(monkeypatch):
     assert out.shape == (4, 2, 8, 4)
 
 
+def test_mixed_radix_col_cache_is_populated():
+    """The wrapper is populated once bases are set and every digit cache holds entries."""
+    entry = KVCacheEntry(key=torch.zeros(1, 1, 2, 2), value=torch.zeros(1, 1, 2, 2))
+    filled = KVCache(kv={0: entry})
+    empty = KVCache()
+    assert MixedRadixColCache().is_populated() is False
+    assert MixedRadixColCache(bases=[3, 3], caches=[filled, empty]).is_populated() is False
+    assert MixedRadixColCache(bases=[], caches=[filled, filled]).is_populated() is False
+    assert MixedRadixColCache(bases=[3, 3], caches=[filled, filled]).is_populated() is True
+
+
 def test_call_before_configure_raises():
     """Running inference on a manager that was never configured raises a clear error."""
     mgr = InferenceManager(enc_name="tf_col", out_dim=4)
@@ -408,26 +419,45 @@ def test_row_chunking_with_feature_shuffles(device, monkeypatch):
     torch.testing.assert_close(out, expected)
 
 
-@pytest.mark.parametrize("n_classes, embed_with_test", [(3, True), (12, False)])
-def test_row_chunking_falls_back_to_unchunked(n_classes, embed_with_test, monkeypatch):
-    """``memory_profile="low"`` is ignored when the rows cannot be embedded independently.
+@pytest.mark.parametrize("device", DEVICES)
+def test_row_chunking_matches_unchunked_above_max_classes(device, monkeypatch):
+    """Chunked mixed-radix ensembling matches the unchunked path above ``max_classes``."""
+    skip_if_device_unusable(device)
+    torch.manual_seed(0)
+    # ``zero_init=False`` gives the blocks non-identity weights, so the
+    # comparison exercises the mixed-radix path.
+    model = TabICL(zero_init=False).eval().to(device)
+    n_classes = model.max_classes + 2
+    X = torch.randn(1, 20, 5, device=device)
+    y_train = (torch.arange(15) % n_classes).float()[None].to(device)
 
-    That is the case with ``embed_with_test=True`` and with more classes than
-    ``max_classes``.
+    monkeypatch.setattr(TabICL, "_derive_row_chunk_size", lambda self, X, cfg: 7)
+    mgr = {"device": device, "use_amp": False}
+    config = InferenceConfig(COL_CONFIG=mgr, ROW_CONFIG=mgr, ICL_CONFIG=mgr)
+    with torch.no_grad():
+        expected = model(X, y_train, inference_config=config)
+        out = model(X, y_train, inference_config=config, memory_profile="low")
+
+    torch.testing.assert_close(out, expected)
+
+
+def test_row_chunking_falls_back_to_unchunked(monkeypatch):
+    """``memory_profile="low"`` is ignored with ``embed_with_test=True``.
+
+    The inducing points then attend to the test rows, so the rows cannot be
+    embedded independently.
     """
     torch.manual_seed(0)
     model = TabICL(zero_init=False).eval()
     X = torch.randn(1, 20, 5)
-    y_train = (torch.arange(15) % n_classes).float()[None]
+    y_train = (torch.arange(15) % 3).float()[None]
 
     monkeypatch.setattr(TabICL, "_derive_row_chunk_size", lambda self, X, cfg: 7)
     mgr = {"device": "cpu", "use_amp": False}
     config = InferenceConfig(COL_CONFIG=mgr, ROW_CONFIG=mgr, ICL_CONFIG=mgr)
     with torch.no_grad():
-        expected = model(X, y_train, embed_with_test=embed_with_test, inference_config=config)
-        out = model(
-            X, y_train, embed_with_test=embed_with_test, inference_config=config, memory_profile="low"
-        )
+        expected = model(X, y_train, embed_with_test=True, inference_config=config)
+        out = model(X, y_train, embed_with_test=True, inference_config=config, memory_profile="low")
 
     torch.testing.assert_close(out, expected)
 

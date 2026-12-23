@@ -16,7 +16,7 @@ from tqdm.auto import tqdm
 import torch
 from torch import Tensor
 
-from .kv_cache import KVCache
+from .kv_cache import KVCache, MixedRadixColCache
 from .attention import flash_attn3_toggle
 from .inference_config import _OFFLOAD_ERROR, _OFFLOAD_TIERS
 from .._torch_devices import resolve_torch_device
@@ -1007,14 +1007,14 @@ class InferenceManager:
     def _prepare_inputs(self, inputs: OrderedDict[str, Any]) -> Dict[str, Any]:
         """Move all inputs to execution device.
 
-        Tensors are moved via to_exe_device, populated KVCaches are moved to
-        exe_device, empty KVCaches and non-tensor values are passed through.
+        Tensors are moved via to_exe_device, populated caches are moved to
+        exe_device, empty caches and other values are passed through.
         """
         prepared: Dict[str, Any] = {}
         for name, value in inputs.items():
             if isinstance(value, torch.Tensor):
                 prepared[name] = self._to_exe_device(value)
-            elif isinstance(value, KVCache):
+            elif isinstance(value, (KVCache, MixedRadixColCache)):
                 prepared[name] = value.to(self.exe_device) if value.is_populated() else value
             else:
                 prepared[name] = value
@@ -1124,7 +1124,11 @@ class InferenceManager:
                 f"(repeat={output_repeat}), device budget: {budget_mb / 1024:.2f}GB"
             )
 
-        store_cache_keys = {name for name, v in inputs.items() if isinstance(v, KVCache) and not v.is_populated()}
+        store_cache_keys = {
+            name
+            for name, v in inputs.items()
+            if isinstance(v, (KVCache, MixedRadixColCache)) and not v.is_populated()
+        }
 
         # Single batch case
         if batch_size >= total_bs:
@@ -1291,7 +1295,8 @@ class InferenceManager:
         Parameters
         ----------
         inputs : OrderedDict[str, Any]
-            Dictionary of inputs. Tensor values are sliced; others pass through.
+            Dictionary of inputs. Tensors and caches are sliced; other values
+            pass through.
 
         batch_dims : Tuple[int]
             Shape of batch dimensions to iterate over.
@@ -1320,11 +1325,17 @@ class InferenceManager:
             for name, value in inputs.items():
                 if isinstance(value, torch.Tensor):
                     batch_dict[name] = self._to_exe_device(value[slice_tuple])
-                elif isinstance(value, KVCache):
+                elif isinstance(value, (KVCache, MixedRadixColCache)):
                     if value.is_populated():
                         # use_cache mode: slice the populated cache along batch dims
                         # and move to execution device
                         batch_dict[name] = value[slice_tuple].to(self.exe_device)
+                    elif isinstance(value, MixedRadixColCache):
+                        # store_cache mode: give each batch a fresh empty wrapper
+                        # that keeps the digit bases
+                        batch_dict[name] = MixedRadixColCache(
+                            bases=list(value.bases), caches=[KVCache() for _ in value.caches]
+                        )
                     else:
                         # store_cache mode: give each batch a fresh empty cache and
                         # forward_fn will populate it in-place
