@@ -202,10 +202,8 @@ class TabICLBaseEstimator(BaseEstimator):
         elif isinstance(self.inference_config, dict):
             self.inference_config_ = InferenceConfig()
             for key, value in self.inference_config.items():
-                if isinstance(init_config.get(key), dict):
+                if key in init_config:
                     init_config[key].update(value)
-                else:
-                    init_config[key] = value
             self.inference_config_.update_from_dict(init_config)
         else:
             self.inference_config_ = self.inference_config

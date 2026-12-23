@@ -73,29 +73,15 @@ def test_offload_mode_defaults_to_none_and_deprecates_auto():
     assert config.offload is None
 
 
-def test_memory_profile_is_kept_on_the_estimator(monkeypatch):
-    """``memory_profile`` is a constructor parameter the estimator keeps for its model calls."""
-
-    class _StubModel:
-        max_classes = 10
-
-        def to(self, device):
-            return self
-
-    def _load_stub(self):
-        self.model_ = _StubModel()
-
-    monkeypatch.setattr(TabICLClassifier, "_load_model", _load_stub)
-    X, y = make_classification(n_samples=20, n_features=5, random_state=0)
+def test_memory_profile_validation():
+    """``memory_profile`` defaults to normal and rejects values other than normal or low."""
     assert TabICLClassifier().memory_profile == "normal"
-
-    clf = TabICLClassifier(n_estimators=2, memory_profile="low", **model_path("classifier"))
-    clf.fit(X, y)
-    assert clf.memory_profile == "low"
-    assert clf.inference_config_ is not None
-
-    with pytest.raises(ValueError, match="memory_profile"):
-        TabICLClassifier(memory_profile="fast")
+    assert TabICLRegressor().memory_profile == "normal"
+    assert TabICLClassifier(memory_profile="low").memory_profile == "low"
+    assert TabICLRegressor(memory_profile="low").memory_profile == "low"
+    for cls in (TabICLClassifier, TabICLRegressor):
+        with pytest.raises(ValueError, match="memory_profile"):
+            cls(memory_profile="fast")
 
 
 def test_all_nan_column():

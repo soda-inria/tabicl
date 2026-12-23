@@ -49,11 +49,9 @@ API changes
   memory.
 
 - `memory_profile` is a new top-level parameter of `TabICLClassifier` and
-  `TabICLRegressor`, defaulting to `"normal"`. `"low"` processes the rows of a
-  table in chunks whose size `memory_budget_mb` determines, training rows
-  first, which lowers peak memory on large tables and costs roughly 50% more
-  compute time across the three inference stages. Predictions are the same
-  up to rounding.
+  `TabICLRegressor`, defaulting to `"normal"`. `"low"` lowers peak memory on
+  large tables at the cost of roughly 50% more compute time across the three
+  inference stages.
 
 - A sequence whose single element is estimated to exceed `memory_budget_mb` runs in
   one-element batches and emits a `RuntimeWarning`.

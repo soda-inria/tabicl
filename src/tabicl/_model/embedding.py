@@ -907,8 +907,7 @@ class ColEmbedding(nn.Module):
 
         y_train : Optional[Tensor], default=None
             Target values of shape (B, train_size) for the first ``train_size``
-            rows of ``X``. Required when store_cache=True, where these are the
-            training rows.
+            rows of ``X``. Required when store_cache=True.
 
         use_cache : bool, default=False
             Whether to use cached values to avoid redundant computation.

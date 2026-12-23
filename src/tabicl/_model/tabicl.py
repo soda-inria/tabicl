@@ -376,16 +376,16 @@ class TabICL(nn.Module):
         """Column-wise embedding -> row-wise interaction, a chunk of rows at a time.
 
         The column embeddings of shape (B, T, H+C, E) then only exist for
-        ``row_chunk_size`` rows. Training rows come first, in chunks that end
-        at the train/test split, then the test rows. ``col_cache`` holds the
-        column embeddings of the training rows; with more classes than
-        ``max_classes`` it is a ``MixedRadixColCache`` holding one column
-        cache per mixed-radix digit.
+        ``row_chunk_size`` rows. Rows are processed in the order they are
+        given, in chunks that never cross the train/test boundary.
+        ``col_cache`` holds the column embeddings of the train rows; with
+        more classes than ``max_classes`` it is a ``MixedRadixColCache``
+        holding one column cache per mixed-radix digit.
 
         Parameters
         ----------
         X : Tensor
-            Input tensor of shape (B, T, H), training rows first.
+            Input tensor of shape (B, T, H), train rows first.
 
         col_cache : KVCache or MixedRadixColCache
             Populated cache of the column-wise embedding.
@@ -472,7 +472,7 @@ class TabICL(nn.Module):
         col_cache: KVCache,
         inference_config: InferenceConfig,
     ) -> None:
-        """Fill ``col_cache`` from the training rows.
+        """Fill ``col_cache`` from the rows of the train split.
 
         A populated cache is left unchanged. With feature shuffles on a model
         without feature grouping, only the columns of the first table are
@@ -581,8 +581,7 @@ class TabICL(nn.Module):
             Inference configuration.
 
         memory_profile : {"normal", "low"}, default="normal"
-            "low" processes the rows in chunks whose size ``memory_budget_mb``
-            determines, lowering peak memory at some compute cost.
+            "low" trades additional compute time for lower peak memory on large tables.
 
         Returns
         -------
@@ -699,8 +698,7 @@ class TabICL(nn.Module):
             Inference configuration. Used only in inference mode.
 
         memory_profile : {"normal", "low"}, default="normal"
-            "low" processes the rows in chunks whose size ``memory_budget_mb``
-            determines, lowering peak memory at some compute cost.
+            "low" trades additional compute time for lower peak memory on large tables.
 
         Returns
         -------
@@ -784,8 +782,7 @@ class TabICL(nn.Module):
             Inference configuration.
 
         memory_profile : {"normal", "low"}, default="normal"
-            "low" processes the rows in chunks whose size ``memory_budget_mb``
-            determines, lowering peak memory at some compute cost.
+            "low" trades additional compute time for lower peak memory on large tables.
 
         Returns
         -------
@@ -915,8 +912,7 @@ class TabICL(nn.Module):
             Inference configuration.
 
         memory_profile : {"normal", "low"}, default="normal"
-            "low" processes the rows in chunks whose size ``memory_budget_mb``
-            determines, lowering peak memory at some compute cost.
+            "low" trades additional compute time for lower peak memory on large tables.
 
         Returns
         -------
@@ -1105,8 +1101,7 @@ class TabICL(nn.Module):
             Inference configuration.
 
         memory_profile : {"normal", "low"}, default="normal"
-            "low" processes the rows in chunks whose size ``memory_budget_mb``
-            determines, lowering peak memory at some compute cost.
+            "low" trades additional compute time for lower peak memory on large tables.
 
         Returns
         -------

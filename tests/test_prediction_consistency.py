@@ -33,13 +33,6 @@ RTOL = 1e-4
 ATOL = 1e-4
 
 
-def _chunking_kwargs(memory_profile: str | None) -> dict:
-    """Estimator keyword arguments enabling row chunking when a memory profile is given."""
-    if memory_profile is None:
-        return {}
-    return {"memory_profile": memory_profile}
-
-
 def _load_task(kind: str) -> tuple[pd.DataFrame, pd.DataFrame, np.ndarray]:
     paths = task_paths(kind)
     missing = [p for p in paths.values() if not os.path.exists(p)]
@@ -56,19 +49,14 @@ def _load_task(kind: str) -> tuple[pd.DataFrame, pd.DataFrame, np.ndarray]:
 
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("kind", ["binary", "multiclass"])
-@pytest.mark.parametrize("memory_profile", [None, "low"])
-def test_predict_proba_consistency(kind, device, memory_profile, monkeypatch):
+@pytest.mark.parametrize("chunking", [{}, {"memory_profile": "low"}])
+def test_predict_proba_consistency(kind, device, chunking, monkeypatch):
     """Classification probabilities match the stored golden snapshot with and without row chunking."""
     skip_if_device_unusable(device)
     monkeypatch.setattr(TabICL, "_derive_row_chunk_size", lambda self, X, cfg: 7)
     X_train, X_test, y_train = _load_task(kind)
 
-    clf = TabICLClassifier(
-        device=device,
-        **ESTIMATOR_KWARGS,
-        **model_path("classifier"),
-        **_chunking_kwargs(memory_profile),
-    )
+    clf = TabICLClassifier(device=device, **ESTIMATOR_KWARGS, **model_path("classifier"), **chunking)
     clf.fit(X_train, y_train)
     proba = clf.predict_proba(X_test)
 
@@ -85,19 +73,14 @@ def test_predict_proba_consistency(kind, device, memory_profile, monkeypatch):
 
 
 @pytest.mark.parametrize("device", DEVICES)
-@pytest.mark.parametrize("memory_profile", [None, "low"])
-def test_predict_regression_consistency(device, memory_profile, monkeypatch):
+@pytest.mark.parametrize("chunking", [{}, {"memory_profile": "low"}])
+def test_predict_regression_consistency(device, chunking, monkeypatch):
     """Regression mean and quantile predictions match the stored golden snapshots with and without row chunking."""
     skip_if_device_unusable(device)
     monkeypatch.setattr(TabICL, "_derive_row_chunk_size", lambda self, X, cfg: 7)
     X_train, X_test, y_train = _load_task("regression")
 
-    reg = TabICLRegressor(
-        device=device,
-        **ESTIMATOR_KWARGS,
-        **model_path("regressor"),
-        **_chunking_kwargs(memory_profile),
-    )
+    reg = TabICLRegressor(device=device, **ESTIMATOR_KWARGS, **model_path("regressor"), **chunking)
     reg.fit(X_train, y_train)
     preds = reg.predict(X_test, output_type=["mean", "quantiles"], alphas=QUANTILE_ALPHAS)
     mean_pred = preds["mean"]

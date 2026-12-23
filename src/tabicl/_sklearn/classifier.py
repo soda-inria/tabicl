@@ -192,10 +192,9 @@ class TabICLClassifier(ClassifierMixin, TabICLBaseEstimator):
 
     memory_profile : {"normal", "low"}, default="normal"
         Compute-time and peak-memory trade-off of the inference passes.
-        "normal" processes all rows in a single pass. "low" processes the
-        rows in chunks whose size ``memory_budget_mb`` determines, training
-        rows first, which lowers peak memory on large tables and costs
-        roughly 50% more compute time across the three inference stages.
+        "normal" processes all rows in a single pass. "low" lowers peak
+        memory on large tables at the cost of roughly 50% more compute time
+        across the three inference stages.
 
     offload_mode : Optional[str], default=None
         Storage tier for column-wise embedding outputs during inference.
