@@ -64,6 +64,13 @@ Inference config details
   `DeprecationWarning` and discards the value. The next release will remove the
   options and will reject a configuration that sets one.
 
+Bug fixes
+---------
+
+- Fix `TypeError` in `fit` for string columns of a pandas DataFrame that hold
+  `pd.NA`, for example after `DataFrame.convert_dtypes()`. ([PR#217](https://github.com/soda-inria/tabicl/pull/217))
+
+
 2.2.1
 =====
 
