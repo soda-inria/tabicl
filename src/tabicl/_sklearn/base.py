@@ -172,7 +172,6 @@ class TabICLBaseEstimator(BaseEstimator):
         use_amp, use_fa3 = self._resolve_amp_fa3()
 
         init_config = {
-            "MEMORY_PROFILE": self.memory_profile,
             "COL_CONFIG": {
                 "device": self.device_,
                 "use_amp": use_amp,

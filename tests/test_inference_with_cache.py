@@ -22,7 +22,7 @@ def test_classifier_kv_cache(device, kv_cache, memory_profile, monkeypatch):
     clf.fit(X_train, y_train)
     pred_no_cache = clf.predict_proba(X_test)
 
-    chunking = {} if memory_profile is None else {"inference_config": {"MEMORY_PROFILE": "low"}}
+    chunking = {} if memory_profile is None else {"memory_profile": "low"}
     clf_cached = TabICLClassifier(n_estimators=2, device=device, kv_cache=kv_cache, **chunking)
     clf_cached.fit(X_train, y_train)
     pred_cached = clf_cached.predict_proba(X_test)

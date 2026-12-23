@@ -73,8 +73,8 @@ def test_offload_mode_defaults_to_none_and_deprecates_auto():
     assert config.offload is None
 
 
-def test_memory_profile_from_inference_config_dict(monkeypatch):
-    """``memory_profile`` and the ``MEMORY_PROFILE`` config key reach the inference configuration."""
+def test_memory_profile_is_kept_on_the_estimator(monkeypatch):
+    """``memory_profile`` is a constructor parameter the estimator keeps for its model calls."""
 
     class _StubModel:
         max_classes = 10
@@ -88,13 +88,11 @@ def test_memory_profile_from_inference_config_dict(monkeypatch):
     monkeypatch.setattr(TabICLClassifier, "_load_model", _load_stub)
     X, y = make_classification(n_samples=20, n_features=5, random_state=0)
     assert TabICLClassifier().memory_profile == "normal"
-    clf = TabICLClassifier(n_estimators=2, inference_config={"MEMORY_PROFILE": "low"}, **model_path("classifier"))
-    clf.fit(X, y)
-    assert clf.inference_config_.MEMORY_PROFILE == "low"
 
     clf = TabICLClassifier(n_estimators=2, memory_profile="low", **model_path("classifier"))
     clf.fit(X, y)
-    assert clf.inference_config_.MEMORY_PROFILE == "low"
+    assert clf.memory_profile == "low"
+    assert clf.inference_config_ is not None
 
     with pytest.raises(ValueError, match="memory_profile"):
         TabICLClassifier(memory_profile="fast")

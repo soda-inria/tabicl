@@ -196,9 +196,6 @@ class TabICLClassifier(ClassifierMixin, TabICLBaseEstimator):
         rows in chunks whose size ``memory_budget_mb`` determines, training
         rows first, which lowers peak memory on large tables and costs
         roughly 50% more compute time across the three inference stages.
-        Predictions are the same up to rounding. Rows run in a single pass
-        when ``embed_with_test=True`` or when the number of classes exceeds
-        the model's ``max_classes``.
 
     offload_mode : Optional[str], default=None
         Storage tier for column-wise embedding outputs during inference.
@@ -245,22 +242,20 @@ class TabICLClassifier(ClassifierMixin, TabICLBaseEstimator):
 
         When None (default):
             - A new InferenceConfig object is created with default settings
-            - The ``device``, ``use_amp``, ``use_fa3``, ``memory_budget_mb``, ``memory_profile``, ``offload_mode``,
+            - The ``device``, ``use_amp``, ``use_fa3``, ``memory_budget_mb``, ``offload_mode``,
               ``disk_offload_dir``, and ``verbose`` parameters from the class initialization are applied to the
               relevant components
 
-        When Dict with allowed top-level keys "COL_CONFIG", "ROW_CONFIG", "ICL_CONFIG", "MEMORY_PROFILE":
+        When Dict with allowed top-level keys "COL_CONFIG", "ROW_CONFIG", "ICL_CONFIG":
             - A new InferenceConfig object is created with default settings
             - Any values explicitly specified in the dictionary will override default defaults
-            - ``MEMORY_PROFILE`` ("normal" or "low") processes the rows in chunks when "low",
-              see :class:`~tabicl._model.inference_config.InferenceConfig`
-            - ``device``, ``use_amp``, ``use_fa3``, ``memory_budget_mb``, ``memory_profile``, ``offload_mode``,
+            - ``device``, ``use_amp``, ``use_fa3``, ``memory_budget_mb``, ``offload_mode``,
               ``disk_offload_dir``, and ``verbose`` from the class initialization are used if they are not
               specified in the dictionary
 
         When InferenceConfig:
             - The provided InferenceConfig object is used directly without modification
-            - ``device``, ``use_amp``, ``use_fa3``, ``memory_budget_mb``, ``memory_profile``, ``offload_mode``,
+            - ``device``, ``use_amp``, ``use_fa3``, ``memory_budget_mb``, ``offload_mode``,
               ``disk_offload_dir``, and ``verbose`` from the class initialization are ignored
             - All settings must be explicitly defined in the provided InferenceConfig object
 
@@ -598,6 +593,7 @@ class TabICLClassifier(ClassifierMixin, TabICLBaseEstimator):
                         store_cache=True,
                         cache_mode=self.cache_mode_,
                         inference_config=self.inference_config_,
+                        memory_profile=self.memory_profile,
                     )
                 caches.append(self.model_._cache)
                 self.model_.clear_cache()
@@ -660,6 +656,7 @@ class TabICLClassifier(ClassifierMixin, TabICLBaseEstimator):
                         return_logits=True if self.average_logits else False,
                         softmax_temperature=self.softmax_temperature,
                         inference_config=self.inference_config_,
+                        memory_profile=self.memory_profile,
                     )
             outputs.append(out.float().cpu().numpy())
 
@@ -705,6 +702,7 @@ class TabICLClassifier(ClassifierMixin, TabICLBaseEstimator):
                         return_logits=True if self.average_logits else False,
                         softmax_temperature=self.softmax_temperature,
                         inference_config=self.inference_config_,
+                        memory_profile=self.memory_profile,
                     )
             outputs.append(out.float().cpu().numpy())
         return np.concatenate(outputs, axis=0)

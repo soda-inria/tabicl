@@ -3,7 +3,7 @@ from __future__ import annotations
 import sys
 import warnings
 from dataclasses import dataclass
-from typing import Dict, Literal, Optional
+from typing import Dict, Optional
 
 import torch
 
@@ -371,25 +371,13 @@ class InferenceConfig:
     mapping. On a CPU execution device ``"disk"`` keeps its disk behaviour, and
     every other non-``None`` value behaves as ``None`` with one
     :class:`DeprecationWarning`.
-
-    Attributes
-    ----------
-    MEMORY_PROFILE : {"normal", "low"}, default="normal"
-        "low" runs the column-wise embedding and the row-wise interaction on
-        chunks of rows whose size ``memory_budget_mb`` determines, training
-        rows first. Peak memory on large tables drops and the inference
-        stages cost roughly 50% more compute time. Predictions are the same
-        up to rounding. "normal" processes all rows in a single pass.
     """
 
     COL_CONFIG: MgrConfig = None
     ROW_CONFIG: MgrConfig = None
     ICL_CONFIG: MgrConfig = None
-    MEMORY_PROFILE: Literal["normal", "low"] = "normal"
 
     def __post_init__(self):
-        self._validate_memory_profile(self.MEMORY_PROFILE)
-
         if isinstance(self.COL_CONFIG, dict):
             self.COL_CONFIG = MgrConfig(**self.COL_CONFIG)
         elif self.COL_CONFIG is None:
@@ -474,11 +462,6 @@ class InferenceConfig:
         elif not isinstance(self.ICL_CONFIG, MgrConfig):
             raise TypeError(f"ICL_CONFIG must be a dict or MgrConfig, got {type(self.ICL_CONFIG)}")
 
-    @staticmethod
-    def _validate_memory_profile(value):
-        if value not in ("normal", "low"):
-            raise ValueError(f"MEMORY_PROFILE must be 'normal' or 'low', got {value!r}")
-
     def update_from_dict(self, config_dict: Dict[str, Dict]):
         """Update configurations from a dictionary.
 
@@ -486,8 +469,7 @@ class InferenceConfig:
         ----------
         config_dict : Dict[str, Dict]
             Dictionary containing configuration updates for ``COL_CONFIG``,
-            ``ROW_CONFIG``, and/or ``ICL_CONFIG``, and/or a new value for
-            ``MEMORY_PROFILE``.
+            ``ROW_CONFIG``, and/or ``ICL_CONFIG``.
 
         Raises
         ------
@@ -495,13 +477,9 @@ class InferenceConfig:
             If dictionary contains keys other than the allowed configuration
             names.
         """
-        allowed_keys = {"COL_CONFIG", "ROW_CONFIG", "ICL_CONFIG", "MEMORY_PROFILE"}
+        allowed_keys = {"COL_CONFIG", "ROW_CONFIG", "ICL_CONFIG"}
         for key in config_dict:
             if key not in allowed_keys:
                 raise KeyError(f"Invalid config key: {key}. Allowed keys: {allowed_keys}")
 
-            if key == "MEMORY_PROFILE":
-                self._validate_memory_profile(config_dict[key])
-                self.MEMORY_PROFILE = config_dict[key]
-            else:
-                getattr(self, key).update(config_dict[key])
+            getattr(self, key).update(config_dict[key])

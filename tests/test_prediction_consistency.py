@@ -37,7 +37,7 @@ def _chunking_kwargs(memory_profile: str | None) -> dict:
     """Estimator keyword arguments enabling row chunking when a memory profile is given."""
     if memory_profile is None:
         return {}
-    return {"inference_config": {"MEMORY_PROFILE": "low"}}
+    return {"memory_profile": memory_profile}
 
 
 def _load_task(kind: str) -> tuple[pd.DataFrame, pd.DataFrame, np.ndarray]:

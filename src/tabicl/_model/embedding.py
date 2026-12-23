@@ -778,7 +778,7 @@ class ColEmbedding(nn.Module):
             Position to split the input into training and test data.
 
         y_train : Optional[Tensor], default=None
-            Target values of shape (..., n_labeled) for the first ``n_labeled``
+            Target values of shape (..., train_size) for the first ``train_size``
             rows of ``features``. Required when store_cache=True and
             target_aware=True.
 
@@ -810,8 +810,8 @@ class ColEmbedding(nn.Module):
                     y_emb = self.y_encoder(y_train.float())
                 else:
                     y_emb = self.y_encoder(y_train.unsqueeze(-1))
-                n_labeled = y_train.shape[-1]
-                src[..., :n_labeled, :] = src[..., :n_labeled, :] + y_emb
+                train_size = y_train.shape[-1]
+                src[..., :train_size, :] = src[..., :train_size, :] + y_emb
 
             src = self.tf_col.forward_with_cache(
                 src, col_cache=col_cache, train_size=train_size, use_cache=use_cache, store_cache=store_cache
@@ -847,7 +847,7 @@ class ColEmbedding(nn.Module):
             Cache object for storing/retrieving ISAB K/V projections.
 
         y_train : Optional[Tensor], default=None
-            Target values of shape (B, n_labeled) for the first ``n_labeled``
+            Target values of shape (B, train_size) for the first ``train_size``
             rows of ``X``. Required when store_cache=True, where these are the
             training rows.
 

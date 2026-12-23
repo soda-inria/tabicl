@@ -13,6 +13,11 @@ from .inference import MemoryEstimator
 from .inference_config import InferenceConfig, MgrConfig
 
 
+def _validate_profile(value):
+    if value not in ("normal", "low"):
+        raise ValueError(f"memory_profile must be 'normal' or 'low', got {value!r}")
+
+
 class TabICL(nn.Module):
     """A Tabular In-Context Learning Foundation Model.
 
@@ -414,15 +419,13 @@ class TabICL(nn.Module):
         else:
             feature_shuffles = None
 
-        n_labeled = 0 if y_train is None else y_train.shape[1]
+        train_size = 0 if y_train is None else y_train.shape[1]
         # The outputs of a chunk stay on the execution device. Only the
         # representations of all rows go to the storage tier of ROW_CONFIG.
         col_chunk_config = MgrConfig(**inference_config.COL_CONFIG).update({"offload": None})
         row_chunk_config = MgrConfig(**inference_config.ROW_CONFIG).update({"offload": None})
-        representations = None
 
-        def embed_chunk(start: int, end: int, y_chunk: Optional[Tensor]) -> None:
-            nonlocal representations
+        def chunk_representations(start: int, end: int, y_chunk: Optional[Tensor]) -> Tensor:
             embeddings = self.col_embedder.forward_with_cache(
                 X[:, start:end],
                 col_cache=col_cache,
@@ -436,19 +439,26 @@ class TabICL(nn.Module):
                 embeddings = embeddings.transpose(1, 2)  # (B, chunk, H+C, E)
             chunk_repr = self.row_interactor(embeddings, mgr_config=row_chunk_config)  # (B, chunk, C*E)
             del embeddings
+            return chunk_repr
 
-            if representations is None:
-                representations = self.row_interactor.allocate_representations(
-                    chunk_repr.shape[0], T, chunk_repr.dtype, mgr_config=inference_config.ROW_CONFIG
-                )
-            representations[:, start:end] = chunk_repr
+        def embed_chunk(start: int, end: int, y_chunk: Optional[Tensor], out: Tensor) -> None:
+            out[:, start:end] = chunk_representations(start, end, y_chunk)
 
-        for start in range(0, n_labeled, row_chunk_size):
-            end = min(start + row_chunk_size, n_labeled)
-            embed_chunk(start, end, y_train[:, start:end])
-        for start in range(n_labeled, T, row_chunk_size):
+        # The first chunk fixes the batch size and dtype of the full output.
+        first_end = min(row_chunk_size, train_size) if train_size > 0 else min(row_chunk_size, T)
+        first_repr = chunk_representations(0, first_end, y_train[:, :first_end] if train_size > 0 else None)
+        representations = self.row_interactor.allocate_representations(
+            first_repr.shape[0], T, first_repr.dtype, mgr_config=inference_config.ROW_CONFIG
+        )
+        representations[:, :first_end] = first_repr
+        del first_repr
+
+        for start in range(first_end, train_size, row_chunk_size):
+            end = min(start + row_chunk_size, train_size)
+            embed_chunk(start, end, y_train[:, start:end], representations)
+        for start in range(max(first_end, train_size), T, row_chunk_size):
             end = min(start + row_chunk_size, T)
-            embed_chunk(start, end, None)
+            embed_chunk(start, end, None, representations)
 
         return representations
 
@@ -473,9 +483,9 @@ class TabICL(nn.Module):
         if col_cache.is_populated():
             return
         assert y_train is not None, "y_train is required to populate the column embedding cache."
-        n_labeled = y_train.shape[1]
+        train_size = y_train.shape[1]
         self.col_embedder.forward_with_cache(
-            X[:, :n_labeled],
+            X[:, :train_size],
             col_cache=col_cache,
             y_train=y_train,
             store_cache=True,
@@ -538,6 +548,7 @@ class TabICL(nn.Module):
         return_logits: bool = True,
         softmax_temperature: float = 0.9,
         inference_config: Optional[InferenceConfig] = None,
+        memory_profile: str = "normal",
     ) -> Tensor:
         """Column-wise embedding -> row-wise interaction -> dataset-wise in-context learning.
 
@@ -572,6 +583,10 @@ class TabICL(nn.Module):
         inference_config : Optional[InferenceConfig], default=None
             Inference configuration.
 
+        memory_profile : {"normal", "low"}, default="normal"
+            "low" processes the rows in chunks whose size ``memory_budget_mb``
+            determines, lowering peak memory at some compute cost.
+
         Returns
         -------
         Tensor
@@ -592,7 +607,7 @@ class TabICL(nn.Module):
         # Column-wise embedding -> Row-wise interaction
         row_chunk_size = (
             self._derive_row_chunk_size(X, inference_config)
-            if inference_config.MEMORY_PROFILE == "low"
+            if memory_profile == "low"
             else None
         )
         if row_chunk_size is not None and X.shape[1] > row_chunk_size and self._can_chunk_rows(y_train, embed_with_test):
@@ -639,6 +654,7 @@ class TabICL(nn.Module):
         return_logits: bool = True,
         softmax_temperature: float = 0.9,
         inference_config: Optional[InferenceConfig] = None,
+        memory_profile: str = "normal",
     ) -> Tensor:
         """Column-wise embedding -> row-wise interaction -> dataset-wise in-context learning.
 
@@ -676,6 +692,10 @@ class TabICL(nn.Module):
         inference_config : Optional[InferenceConfig], default=None
             Inference configuration. Used only in inference mode.
 
+        memory_profile : {"normal", "low"}, default="normal"
+            "low" processes the rows in chunks whose size ``memory_budget_mb``
+            determines, lowering peak memory at some compute cost.
+
         Returns
         -------
         Tensor
@@ -694,6 +714,8 @@ class TabICL(nn.Module):
                     If return_logits=False: Probabilities of shape (B, test_size, num_classes)
         """
 
+        _validate_profile(memory_profile)
+
         if self.training:
             out = self._train_forward(X, y_train, d=d, embed_with_test=embed_with_test)
         else:
@@ -705,6 +727,7 @@ class TabICL(nn.Module):
                 return_logits=return_logits,
                 softmax_temperature=softmax_temperature,
                 inference_config=inference_config,
+                memory_profile=memory_profile,
             )
 
         return out
@@ -717,6 +740,7 @@ class TabICL(nn.Module):
         alphas: Optional[List[float]] = None,
         embed_with_test: bool = False,
         inference_config: InferenceConfig = None,
+        memory_profile: str = "normal",
     ) -> Tensor:
         """Compute summary statistics from predicted quantiles.
 
@@ -753,6 +777,10 @@ class TabICL(nn.Module):
         inference_config : InferenceConfig
             Inference configuration.
 
+        memory_profile : {"normal", "low"}, default="normal"
+            "low" processes the rows in chunks whose size ``memory_budget_mb``
+            determines, lowering peak memory at some compute cost.
+
         Returns
         -------
         Tensor or dict of Tensors
@@ -766,10 +794,15 @@ class TabICL(nn.Module):
             - "raw_quantiles": (B, test_size, num_quantiles), where `num_quantiles` denotes 
                 the number of quantile levels configured in the model architecture.
         """
+        _validate_profile(memory_profile)
         assert self.max_classes == 0, "predict_stats is only applicable for regression tasks"
 
         raw_quantiles = self._inference_forward(
-            X, y_train, embed_with_test=embed_with_test, inference_config=inference_config
+            X,
+            y_train,
+            embed_with_test=embed_with_test,
+            inference_config=inference_config,
+            memory_profile=memory_profile,
         )  # (B, test_size, num_quantiles)
 
         dist = self.quantile_dist(raw_quantiles)
@@ -812,6 +845,7 @@ class TabICL(nn.Module):
         cache: Optional[TabICLCache] = None,
         cache_mode: str = "kv",
         inference_config: Optional[InferenceConfig] = None,
+        memory_profile: str = "normal",
     ) -> Optional[Tensor]:
         """Forward pass with caching support for efficient inference.
 
@@ -874,6 +908,10 @@ class TabICL(nn.Module):
         inference_config : Optional[InferenceConfig], default=None
             Inference configuration.
 
+        memory_profile : {"normal", "low"}, default="normal"
+            "low" processes the rows in chunks whose size ``memory_budget_mb``
+            determines, lowering peak memory at some compute cost.
+
         Returns
         -------
         Optional[Tensor]
@@ -887,6 +925,8 @@ class TabICL(nn.Module):
             if store_cache=True but X_train or y_train is None, or
             if use_cache=True but X_test is None or no cache exists.
         """
+
+        _validate_profile(memory_profile)
 
         if cache is not None:
             use_cache = True
@@ -932,7 +972,7 @@ class TabICL(nn.Module):
         # Column-wise embedding with cache support -> Row-wise interaction
         row_chunk_size = (
             self._derive_row_chunk_size(X, inference_config)
-            if inference_config.MEMORY_PROFILE == "low"
+            if memory_profile == "low"
             else None
         )
         if row_chunk_size is not None and X.shape[1] > row_chunk_size:
@@ -1012,6 +1052,7 @@ class TabICL(nn.Module):
         cache: Optional[TabICLCache] = None,
         cache_mode: str = "kv",
         inference_config: Optional[InferenceConfig] = None,
+        memory_profile: str = "normal",
     ) -> Optional[Tensor]:
         """Compute summary statistics from predicted quantiles with KV caching.
 
@@ -1057,6 +1098,10 @@ class TabICL(nn.Module):
         inference_config : Optional[InferenceConfig], default=None
             Inference configuration.
 
+        memory_profile : {"normal", "low"}, default="normal"
+            "low" processes the rows in chunks whose size ``memory_budget_mb``
+            determines, lowering peak memory at some compute cost.
+
         Returns
         -------
         Tensor or dict of Tensors or None
@@ -1072,6 +1117,7 @@ class TabICL(nn.Module):
             - "raw_quantiles": (B, test_size, num_quantiles), where `num_quantiles` denotes 
                 the number of quantile levels configured in the model architecture.
         """
+        _validate_profile(memory_profile)
         assert self.max_classes == 0, "predict_stats_with_cache is only applicable for regression tasks"
 
         raw_quantiles = self.forward_with_cache(
@@ -1083,6 +1129,7 @@ class TabICL(nn.Module):
             cache=cache,
             cache_mode=cache_mode,
             inference_config=inference_config,
+            memory_profile=memory_profile,
         )
 
         if raw_quantiles is None:

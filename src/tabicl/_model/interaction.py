@@ -9,7 +9,7 @@ from torch import nn, Tensor
 from torch.utils.checkpoint import checkpoint
 
 from .encoders import Encoder
-from .inference import InferenceManager
+from .inference import DiskTensor, InferenceManager
 from .inference_config import MgrConfig, InferenceConfig
 
 
@@ -280,7 +280,10 @@ class RowInteraction(nn.Module):
             mgr_config = InferenceConfig().ROW_CONFIG
         self.inference_mgr.configure(**mgr_config)
 
-        return self.inference_mgr.allocate_output((B, T, self.num_cls * self.embed_dim), dtype)
+        out, _ = self.inference_mgr._allocate_output_buffer(
+            self.inference_mgr.offload_mode, (B, T, self.num_cls * self.embed_dim), dtype
+        )
+        return out.tensor if isinstance(out, DiskTensor) else out
 
     def forward(self, embeddings: Tensor, d: Optional[Tensor] = None, mgr_config: MgrConfig = None) -> Tensor:
         """Transform feature embeddings into row representations.
