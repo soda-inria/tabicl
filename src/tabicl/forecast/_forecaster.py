@@ -182,7 +182,8 @@ class TabICLForecaster:
                 stacklevel=2,
             )
 
-        return context_tsdf, future_tsdf
+        columns = ["target", *valid_covariates]
+        return context_tsdf[columns], future_tsdf[columns]
 
     @staticmethod
     def _ensure_item_id(df: pd.DataFrame, item_id_column: str) -> pd.DataFrame:
