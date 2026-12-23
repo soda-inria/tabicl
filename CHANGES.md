@@ -64,6 +64,14 @@ Inference config details
   `DeprecationWarning` and discards the value. The next release will remove the
   options and will reject a configuration that sets one.
 
+Bug fixes
+---------
+
+- Fix `TabICLUnsupervised.score_samples` using one feature ordering per feature for
+  `n_permutations >= 2`. It now uses at most `n_permutations` orderings, so scores change for data
+  with more features than that. ([PR#215](https://github.com/soda-inria/tabicl/pull/215))
+
+
 2.2.1
 =====
 
