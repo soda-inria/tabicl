@@ -64,6 +64,13 @@ Inference config details
   `DeprecationWarning` and discards the value. The next release will remove the
   options and will reject a configuration that sets one.
 
+Bug fixes
+---------
+
+- Fix `TabICLForecaster` results depending on the row order of the input. Context and future data
+  are now sorted by timestamp before slicing and feature generation. ([PR#214](https://github.com/soda-inria/tabicl/pull/214))
+
+
 2.2.1
 =====
 
