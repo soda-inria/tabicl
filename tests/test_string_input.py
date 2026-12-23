@@ -4,6 +4,7 @@ import pytest
 from sklearn.base import is_classifier, is_regressor
 
 from tabicl import TabICLClassifier, TabICLRegressor
+from tabicl._sklearn.preprocessing import TransformToNumerical
 
 @pytest.mark.parametrize("Estimator", [TabICLClassifier, TabICLRegressor])
 def test_handles_string_dataframe_without_crashing(Estimator):
@@ -70,3 +71,29 @@ def test_string_numpy_object_array_raises(Estimator):
 
     with pytest.raises(ValueError, match="castable to a numeric dtype"):
         est.fit(X, y)
+
+
+def _pyarrow_string_column(values):
+    pytest.importorskip("pyarrow")
+    return pd.Series(values, dtype="string[pyarrow]")
+
+
+@pytest.mark.parametrize(
+    "make_column",
+    [
+        lambda values: pd.Series(values, dtype="string"),
+        lambda values: pd.Series(values, dtype=object),
+        lambda values: pd.Series(values, dtype="string").astype("category"),
+        _pyarrow_string_column,
+    ],
+    ids=["string", "object", "category", "string[pyarrow]"],
+)
+def test_string_column_with_pd_na_is_encoded_as_missing(make_column):
+    """pd.NA, as produced by DataFrame.convert_dtypes(), gets the code -1."""
+    X = pd.DataFrame({"x": make_column(["a", pd.NA, "b"])})
+    original = X.copy()
+
+    fitted = TransformToNumerical().fit(X)
+
+    np.testing.assert_array_equal(fitted.transform(X).ravel(), [0, -1, 1])
+    pd.testing.assert_frame_equal(X, original)
