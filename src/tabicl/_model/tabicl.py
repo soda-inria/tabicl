@@ -3,13 +3,21 @@ from typing import Optional, List, Union, Literal
 
 import torch
 from torch import nn, Tensor
+from tqdm.auto import tqdm
 
+from .._torch_devices import resolve_torch_device
 from .embedding import ColEmbedding
 from .interaction import RowInteraction
 from .learning import ICLearning
 from .quantile_dist import QuantileToDistribution
-from .kv_cache import TabICLCache
-from .inference_config import InferenceConfig
+from .kv_cache import KVCache, MixedRadixColCache, TabICLCache
+from .inference import MemoryEstimator
+from .inference_config import InferenceConfig, MgrConfig
+
+
+def _validate_profile(value):
+    if value not in ("normal", "low"):
+        raise ValueError(f"memory_profile must be 'normal' or 'low', got {value!r}")
 
 
 class TabICL(nn.Module):
@@ -358,6 +366,218 @@ class TabICL(nn.Module):
         # Dataset-wise in-context learning
         return self.icl_predictor(representations, y_train=y_train)
 
+    def _embed_rows_chunked(
+        self,
+        X: Tensor,
+        col_cache: Union[KVCache, MixedRadixColCache],
+        row_chunk_size: int,
+        y_train: Optional[Tensor] = None,
+        feature_shuffles: Optional[List[List[int]]] = None,
+        inference_config: Optional[InferenceConfig] = None,
+    ) -> Tensor:
+        """Column-wise embedding -> row-wise interaction, a chunk of rows at a time.
+
+        The column embeddings of shape (B, T, H+C, E) then only exist for
+        ``row_chunk_size`` rows. Rows are processed in the order they are
+        given, in chunks that never cross the train/test boundary.
+        ``col_cache`` holds the column embeddings of the train rows; with
+        more classes than ``max_classes`` it is a ``MixedRadixColCache``
+        holding one column cache per mixed-radix digit.
+
+        Parameters
+        ----------
+        X : Tensor
+            Input tensor of shape (B, T, H), train rows first.
+
+        col_cache : KVCache or MixedRadixColCache
+            Populated cache of the column-wise embedding.
+
+        row_chunk_size : int
+            Maximum number of rows embedded at once.
+
+        y_train : Optional[Tensor], default=None
+            Training labels of shape (B, train_size). None if ``X`` contains
+            only test rows.
+
+        feature_shuffles : Optional[List[List[int]]], default=None
+            Feature shuffle patterns of the tables in ``X``, see ``forward``.
+
+        inference_config : Optional[InferenceConfig], default=None
+            Inference configuration.
+
+        Returns
+        -------
+        Tensor
+            Row representations of shape (B, T, C*E).
+        """
+        if inference_config is None:
+            inference_config = InferenceConfig()
+
+        assert col_cache.is_populated(), "The column embedding cache must be populated before chunking."
+
+        T = X.shape[1]
+        B, _, H = X.shape
+        if feature_shuffles is not None and not self.col_embedder.feature_group:
+            # The columns of the first table are embedded and permuted for the others
+            X = X[:1]
+            y_train = y_train[:1] if y_train is not None else None
+        else:
+            feature_shuffles = None
+
+        train_size = 0 if y_train is None else y_train.shape[1]
+        # The outputs of a chunk stay on the execution device. Only the
+        # representations of all rows go to the storage tier of ROW_CONFIG.
+        col_chunk_config = MgrConfig(**inference_config.COL_CONFIG).update({"offload": None, "verbose": False})
+        row_chunk_config = MgrConfig(**inference_config.ROW_CONFIG).update({"offload": None, "verbose": False})
+
+        def chunk_representations(start: int, end: int, y_chunk: Optional[Tensor]) -> Tensor:
+            embeddings = self.col_embedder.forward_with_cache(
+                X[:, start:end],
+                col_cache=col_cache,
+                y_train=y_chunk,
+                use_cache=True,
+                store_cache=False,
+                mgr_config=col_chunk_config,
+            )  # (1 or B, chunk, H+C, E)
+            if feature_shuffles is not None:
+                embeddings = self.col_embedder.apply_feature_shuffles(embeddings[0].transpose(0, 1), feature_shuffles)
+                embeddings = embeddings.transpose(1, 2)  # (B, chunk, H+C, E)
+            chunk_repr = self.row_interactor(
+                embeddings, mgr_config=row_chunk_config, auto_batch=False
+            )  # (B, chunk, C*E)
+            del embeddings
+            return chunk_repr
+
+        # The first batch fixes the batch size and dtype of the full output.
+        first_end = min(row_chunk_size, train_size) if train_size > 0 else min(row_chunk_size, T)
+        num_batches = (
+            1
+            + len(range(first_end, train_size, row_chunk_size))
+            + len(range(max(first_end, train_size), T, row_chunk_size))
+        )
+        verbose = inference_config.ROW_CONFIG.get("verbose", False)
+        if verbose:
+            # The row batches are sized to fit the memory budget already, so
+            # report that plan in the lines the manager prints for an
+            # auto-batched pass.
+            budget_mb = inference_config.ROW_CONFIG.memory_budget_mb
+            group = self.col_embedder.feature_group
+            num_cols = H
+            if group:
+                size = self.col_embedder.feature_group_size
+                mode = "same" if group is True else group
+                if mode != "same":
+                    num_cols = (H + (size - H % size) % size) // size
+            seq_len = num_cols + self.col_embedder.reserve_cls_tokens
+            out_dim = self.row_interactor.num_cls * self.row_interactor.embed_dim
+            # The manager reports the input tensor's dtype, which the column
+            # embedder emits in the autocast dtype while use_amp is on.
+            if inference_config.COL_CONFIG.get("use_amp", True):
+                device = resolve_torch_device(inference_config.COL_CONFIG.get("device"))
+                repr_dtype = torch.get_autocast_dtype(device.type)
+            else:
+                repr_dtype = X.dtype
+            output_mb = torch.tensor([], dtype=repr_dtype).element_size() * B * T * out_dim / (1024 * 1024)
+            offload = inference_config.ROW_CONFIG.get("offload")
+            mode_name = "none" if offload is None else offload.upper()
+            print(
+                f"\nBatch memory budget: {budget_mb / 1024:.2f}GB ({budget_mb:.0f}MB static budget), "
+                f"seq_len: {seq_len}, estimated batch size for tf_row: {B * row_chunk_size}"
+            )
+            print(
+                f"Offload request: mode={mode_name}, output size: {output_mb / 1024:.2f}GB "
+                f"(repeat=1), device budget: {budget_mb / 1024:.2f}GB"
+            )
+            print(f"Row batches: batch size {row_chunk_size}, {num_batches} batches over {T} rows")
+
+        def row_batches():
+            yield 0, first_end, y_train[:, :first_end] if train_size > 0 else None
+            for start in range(first_end, train_size, row_chunk_size):
+                end = min(start + row_chunk_size, train_size)
+                yield start, end, y_train[:, start:end]
+            for start in range(max(first_end, train_size), T, row_chunk_size):
+                end = min(start + row_chunk_size, T)
+                yield start, end, None
+
+        batches = row_batches()
+        if verbose:
+            batches = tqdm(batches, total=num_batches, desc="Processing tf_row", unit="batch")
+
+        representations = None
+        for start, end, y_batch in batches:
+            batch_repr = chunk_representations(start, end, y_batch)
+            if representations is None:
+                representations = self.row_interactor.allocate_representations(
+                    batch_repr.shape[0], T, batch_repr.dtype, mgr_config=inference_config.ROW_CONFIG
+                )
+            representations[:, start:end] = batch_repr
+            del batch_repr
+
+        return representations
+
+    def _fill_col_cache(
+        self,
+        X: Tensor,
+        y_train: Optional[Tensor],
+        feature_shuffles: Optional[List[List[int]]],
+        col_cache: KVCache,
+        inference_config: InferenceConfig,
+    ) -> None:
+        """Fill ``col_cache`` from the rows of the train split.
+
+        A populated cache is left unchanged. With feature shuffles on a model
+        without feature grouping, only the columns of the first table are
+        embedded and permuted for the others.
+        """
+        if feature_shuffles is not None and not self.col_embedder.feature_group:
+            X = X[:1]
+            y_train = y_train[:1] if y_train is not None else None
+
+        if col_cache.is_populated():
+            return
+        assert y_train is not None, "y_train is required to populate the column embedding cache."
+        train_size = y_train.shape[1]
+        self.col_embedder.forward_with_cache(
+            X[:, :train_size],
+            col_cache=col_cache,
+            y_train=y_train,
+            store_cache=True,
+            use_cache=False,
+            mgr_config=inference_config.COL_CONFIG,
+            discard_output=True,
+        )
+
+    def _derive_row_chunk_size(self, X: Tensor, inference_config: InferenceConfig) -> int:
+        """Largest row batch whose estimated memory fits ``ROW_CONFIG.memory_budget_mb``.
+
+        The row-module pass runs on an input of batch ``B * chunk`` and
+        sequence length ``S``, where ``B`` is the number of tables and ``S``
+        the number of tokens per row; the chunk inverts that estimate. Within
+        each row batch the column-module pass column-batches its input under
+        its own budget, ``COL_CONFIG.memory_budget_mb``.
+        """
+        B, _, H = X.shape
+        col_embedder = self.col_embedder
+        S = H + col_embedder.reserve_cls_tokens
+        E = col_embedder.embed_dim
+        target = inference_config.ROW_CONFIG.memory_budget_mb
+
+        bs_row = MemoryEstimator.estimate_batch_size(
+            seq_len=S,
+            target_memory=target,
+            enc_name="tf_row",
+            include_inputs=True,
+            in_dim=E,
+        )
+        return max(1, bs_row // B)
+
+    def _can_chunk_rows(self, y_train: Tensor, embed_with_test: bool = False) -> bool:
+        """Whether the rows of this input can be embedded independently of each other.
+
+        They cannot when the inducing points also attend to test rows.
+        """
+        return not embed_with_test
+
     def _inference_forward(
         self,
         X: Tensor,
@@ -367,6 +587,7 @@ class TabICL(nn.Module):
         return_logits: bool = True,
         softmax_temperature: float = 0.9,
         inference_config: Optional[InferenceConfig] = None,
+        memory_profile: str = "normal",
     ) -> Tensor:
         """Column-wise embedding -> row-wise interaction -> dataset-wise in-context learning.
 
@@ -401,6 +622,9 @@ class TabICL(nn.Module):
         inference_config : Optional[InferenceConfig], default=None
             Inference configuration.
 
+        memory_profile : {"normal", "low"}, default="normal"
+            "low" trades additional compute time for lower peak memory on large tables.
+
         Returns
         -------
         Tensor
@@ -419,16 +643,42 @@ class TabICL(nn.Module):
             inference_config = InferenceConfig()
 
         # Column-wise embedding -> Row-wise interaction
-        representations = self.row_interactor(
-            self.col_embedder(
-                X,
-                y_train=y_train,
-                embed_with_test=embed_with_test,
-                feature_shuffles=feature_shuffles,
-                mgr_config=inference_config.COL_CONFIG,
-            ),
-            mgr_config=inference_config.ROW_CONFIG,
+        row_chunk_size = (
+            self._derive_row_chunk_size(X, inference_config)
+            if memory_profile == "low"
+            else None
         )
+        if row_chunk_size is not None and X.shape[1] > row_chunk_size and self._can_chunk_rows(y_train, embed_with_test):
+            if (
+                self.col_embedder.target_aware
+                and self.max_classes > 0
+                and int(y_train.max().item()) + 1 > self.max_classes
+            ):
+                num_classes = int(y_train.max().item()) + 1
+                bases = self.col_embedder._compute_mixed_radix_bases(num_classes)
+                col_cache = MixedRadixColCache(bases=bases, caches=[KVCache() for _ in bases])
+            else:
+                col_cache = KVCache()
+            self._fill_col_cache(X, y_train, feature_shuffles, col_cache, inference_config)
+            representations = self._embed_rows_chunked(
+                X,
+                col_cache=col_cache,
+                row_chunk_size=row_chunk_size,
+                y_train=y_train,
+                feature_shuffles=feature_shuffles,
+                inference_config=inference_config,
+            )
+        else:
+            representations = self.row_interactor(
+                self.col_embedder(
+                    X,
+                    y_train=y_train,
+                    embed_with_test=embed_with_test,
+                    feature_shuffles=feature_shuffles,
+                    mgr_config=inference_config.COL_CONFIG,
+                ),
+                mgr_config=inference_config.ROW_CONFIG,
+            )
 
         # Dataset-wise in-context learning
         out = self.icl_predictor(
@@ -451,6 +701,7 @@ class TabICL(nn.Module):
         return_logits: bool = True,
         softmax_temperature: float = 0.9,
         inference_config: Optional[InferenceConfig] = None,
+        memory_profile: str = "normal",
     ) -> Tensor:
         """Column-wise embedding -> row-wise interaction -> dataset-wise in-context learning.
 
@@ -488,6 +739,9 @@ class TabICL(nn.Module):
         inference_config : Optional[InferenceConfig], default=None
             Inference configuration. Used only in inference mode.
 
+        memory_profile : {"normal", "low"}, default="normal"
+            "low" trades additional compute time for lower peak memory on large tables.
+
         Returns
         -------
         Tensor
@@ -506,6 +760,8 @@ class TabICL(nn.Module):
                     If return_logits=False: Probabilities of shape (B, test_size, num_classes)
         """
 
+        _validate_profile(memory_profile)
+
         if self.training:
             out = self._train_forward(X, y_train, d=d, embed_with_test=embed_with_test)
         else:
@@ -517,6 +773,7 @@ class TabICL(nn.Module):
                 return_logits=return_logits,
                 softmax_temperature=softmax_temperature,
                 inference_config=inference_config,
+                memory_profile=memory_profile,
             )
 
         return out
@@ -529,6 +786,7 @@ class TabICL(nn.Module):
         alphas: Optional[List[float]] = None,
         embed_with_test: bool = False,
         inference_config: InferenceConfig = None,
+        memory_profile: str = "normal",
     ) -> Tensor:
         """Compute summary statistics from predicted quantiles.
 
@@ -565,6 +823,9 @@ class TabICL(nn.Module):
         inference_config : InferenceConfig
             Inference configuration.
 
+        memory_profile : {"normal", "low"}, default="normal"
+            "low" trades additional compute time for lower peak memory on large tables.
+
         Returns
         -------
         Tensor or dict of Tensors
@@ -578,10 +839,15 @@ class TabICL(nn.Module):
             - "raw_quantiles": (B, test_size, num_quantiles), where `num_quantiles` denotes 
                 the number of quantile levels configured in the model architecture.
         """
+        _validate_profile(memory_profile)
         assert self.max_classes == 0, "predict_stats is only applicable for regression tasks"
 
         raw_quantiles = self._inference_forward(
-            X, y_train, embed_with_test=embed_with_test, inference_config=inference_config
+            X,
+            y_train,
+            embed_with_test=embed_with_test,
+            inference_config=inference_config,
+            memory_profile=memory_profile,
         )  # (B, test_size, num_quantiles)
 
         dist = self.quantile_dist(raw_quantiles)
@@ -624,6 +890,7 @@ class TabICL(nn.Module):
         cache: Optional[TabICLCache] = None,
         cache_mode: str = "kv",
         inference_config: Optional[InferenceConfig] = None,
+        memory_profile: str = "normal",
     ) -> Optional[Tensor]:
         """Forward pass with caching support for efficient inference.
 
@@ -686,6 +953,9 @@ class TabICL(nn.Module):
         inference_config : Optional[InferenceConfig], default=None
             Inference configuration.
 
+        memory_profile : {"normal", "low"}, default="normal"
+            "low" trades additional compute time for lower peak memory on large tables.
+
         Returns
         -------
         Optional[Tensor]
@@ -699,6 +969,8 @@ class TabICL(nn.Module):
             if store_cache=True but X_train or y_train is None, or
             if use_cache=True but X_test is None or no cache exists.
         """
+
+        _validate_profile(memory_profile)
 
         if cache is not None:
             use_cache = True
@@ -742,17 +1014,33 @@ class TabICL(nn.Module):
             y_train = None
 
         # Column-wise embedding with cache support -> Row-wise interaction
-        representations = self.row_interactor(
-            self.col_embedder.forward_with_cache(
+        row_chunk_size = (
+            self._derive_row_chunk_size(X, inference_config)
+            if memory_profile == "low"
+            else None
+        )
+        if row_chunk_size is not None and X.shape[1] > row_chunk_size:
+            # Mixed-radix ensembling, which cannot be chunked, is rejected by caching anyway
+            self._fill_col_cache(X, y_train, None, self._cache.col_cache, inference_config)
+            representations = self._embed_rows_chunked(
                 X,
                 col_cache=self._cache.col_cache,
+                row_chunk_size=row_chunk_size,
                 y_train=y_train,
-                use_cache=use_cache,
-                store_cache=store_cache,
-                mgr_config=inference_config.COL_CONFIG,
-            ),
-            mgr_config=inference_config.ROW_CONFIG,
-        )
+                inference_config=inference_config,
+            )
+        else:
+            representations = self.row_interactor(
+                self.col_embedder.forward_with_cache(
+                    X,
+                    col_cache=self._cache.col_cache,
+                    y_train=y_train,
+                    use_cache=use_cache,
+                    store_cache=store_cache,
+                    mgr_config=inference_config.COL_CONFIG,
+                ),
+                mgr_config=inference_config.ROW_CONFIG,
+            )
 
         # Dataset-wise in-context learning
         if cache_mode == "repr":
@@ -808,6 +1096,7 @@ class TabICL(nn.Module):
         cache: Optional[TabICLCache] = None,
         cache_mode: str = "kv",
         inference_config: Optional[InferenceConfig] = None,
+        memory_profile: str = "normal",
     ) -> Optional[Tensor]:
         """Compute summary statistics from predicted quantiles with KV caching.
 
@@ -853,6 +1142,9 @@ class TabICL(nn.Module):
         inference_config : Optional[InferenceConfig], default=None
             Inference configuration.
 
+        memory_profile : {"normal", "low"}, default="normal"
+            "low" trades additional compute time for lower peak memory on large tables.
+
         Returns
         -------
         Tensor or dict of Tensors or None
@@ -868,6 +1160,7 @@ class TabICL(nn.Module):
             - "raw_quantiles": (B, test_size, num_quantiles), where `num_quantiles` denotes 
                 the number of quantile levels configured in the model architecture.
         """
+        _validate_profile(memory_profile)
         assert self.max_classes == 0, "predict_stats_with_cache is only applicable for regression tasks"
 
         raw_quantiles = self.forward_with_cache(
@@ -879,6 +1172,7 @@ class TabICL(nn.Module):
             cache=cache,
             cache_mode=cache_mode,
             inference_config=inference_config,
+            memory_profile=memory_profile,
         )
 
         if raw_quantiles is None:

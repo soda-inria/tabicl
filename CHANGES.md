@@ -48,6 +48,10 @@ API changes
   another storage with `offload_mode`, taking further pressure off device
   memory.
 
+- `memory_profile` is a new top-level parameter of `TabICLClassifier` and
+  `TabICLRegressor`, defaulting to `"normal"`. `"low"` lowers peak memory on
+  large tables at the cost of roughly 50% more compute time.
+
 - A sequence whose single element is estimated to exceed `memory_budget_mb` runs in
   one-element batches and emits a `RuntimeWarning`.
 

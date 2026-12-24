@@ -16,7 +16,7 @@ from tqdm.auto import tqdm
 import torch
 from torch import Tensor
 
-from .kv_cache import KVCache, KVCacheBatchWriter
+from .kv_cache import KVCache, KVCacheBatchWriter, MixedRadixColCache
 from .attention import flash_attn3_toggle
 from .inference_config import _OFFLOAD_ERROR, _OFFLOAD_TIERS
 from .._torch_devices import resolve_torch_device
@@ -941,14 +941,14 @@ class InferenceManager:
     def _prepare_inputs(self, inputs: OrderedDict[str, Any]) -> Dict[str, Any]:
         """Move all inputs to execution device.
 
-        Tensors are moved via to_exe_device, populated KVCaches are moved to
-        exe_device, empty KVCaches and non-tensor values are passed through.
+        Tensors are moved via to_exe_device, populated caches are moved to
+        exe_device, empty caches and other values are passed through.
         """
         prepared: Dict[str, Any] = {}
         for name, value in inputs.items():
             if isinstance(value, torch.Tensor):
                 prepared[name] = self._to_exe_device(value)
-            elif isinstance(value, KVCache):
+            elif isinstance(value, (KVCache, MixedRadixColCache)):
                 prepared[name] = value.to(self.exe_device) if value.is_populated() else value
             else:
                 prepared[name] = value
@@ -968,7 +968,8 @@ class InferenceManager:
         inputs: OrderedDict[str, Any],
         auto_batch: bool = True,
         output_repeat: int = 1,
-    ) -> Tensor:
+        discard_output: bool = False,
+    ) -> Optional[Tensor]:
         """Execute forward pass with automatic batching and memory management.
 
         This method runs the provided forward function on the inputs, splitting
@@ -996,11 +997,16 @@ class InferenceManager:
             the output will be manipulated to create multiple derived outputs in
             subsequent operations (e.g. shuffled multiple times for feature ordering).
 
+        discard_output : bool, default=False
+            If True, the outputs are not gathered and ``None`` is returned. Use it
+            when ``forward_fn`` is run only to fill a ``KVCache`` input.
+
         Returns
         -------
-        Tensor
-            Combined output tensor from all batches, in the storage tier named by
-            the ``offload`` request:
+        Optional[Tensor]
+            ``None`` if ``discard_output=True``. Otherwise the combined output
+            tensor from all batches, in the storage tier named by the ``offload``
+            request:
 
             - ``None``: tensor on the execution device
             - ``"cpu"``: host tensor (pinned or regular)
@@ -1011,7 +1017,8 @@ class InferenceManager:
 
         # Non-batched execution
         if not auto_batch:
-            return self._run_forward(forward_fn, self._prepare_inputs(inputs))
+            out = self._run_forward(forward_fn, self._prepare_inputs(inputs))
+            return None if discard_output else out
 
         # Extract shape/dtype info
         first_value = next(iter(inputs.values()))
@@ -1051,9 +1058,19 @@ class InferenceManager:
                 f"(repeat={output_repeat}), device budget: {budget_mb / 1024:.2f}GB"
             )
 
+        # Mixed-radix caches are filled batch by batch through fresh wrappers,
+        # so their entries are copied into the cache of the whole pass.
+        store_cache_keys = {
+            name
+            for name, v in inputs.items()
+            if isinstance(v, MixedRadixColCache) and not v.is_populated()
+        }
+
         # Single batch case
         if batch_size >= total_bs:
             out = self._run_forward(forward_fn, self._prepare_inputs(inputs))
+            if discard_output:
+                return None
             if mode is None:
                 return out
             if mode is OffloadMode.CPU:
@@ -1063,13 +1080,16 @@ class InferenceManager:
             outputs.flush()
             return outputs.tensor
 
-        outputs, _ = self._allocate_output_buffer(mode, tuple(output_shape), input_dtype)
+        outputs = None
+        if not discard_output:
+            outputs, _ = self._allocate_output_buffer(mode, tuple(output_shape), input_dtype)
 
         # Async copy stages accelerator-to-host movement; a CPU run writes host
         # memory directly, so it has nothing to stage.
         async_copy: Optional[AsyncCopyManager] = None
         if (
             self.use_async
+            and not discard_output
             and mode in (OffloadMode.CPU, OffloadMode.DISK)
             and self.exe_device.type != "cpu"
         ):
@@ -1093,6 +1113,22 @@ class InferenceManager:
 
         for batch_dict, indices in batch_iterator:
             out = self._run_forward(forward_fn, batch_dict)
+
+            # Mixed-radix batches fill a fresh wrapper, so copy its digit caches
+            # into the cache of the whole pass.
+            for cache_key in store_cache_keys:
+                batch_cache = batch_dict[cache_key]
+                if batch_cache.is_populated():
+                    original_cache = inputs[cache_key]
+                    if not original_cache.is_populated():
+                        # First populated batch: use its shapes as a template to
+                        # pre-allocate zero tensors with the full batch dimensions.
+                        original_cache.preallocate(batch_cache, tuple(batch_dims), device=self.exe_device)
+                    original_cache[indices] = batch_cache
+
+            if discard_output:
+                del out, batch_dict
+                continue
 
             if mode is None:
                 outputs[indices] = out
@@ -1196,7 +1232,8 @@ class InferenceManager:
         Parameters
         ----------
         inputs : OrderedDict[str, Any]
-            Dictionary of inputs. Tensor values are sliced; others pass through.
+            Dictionary of inputs. Tensors and caches are sliced; other values
+            pass through.
 
         batch_dims : Tuple[int]
             Shape of batch dimensions to iterate over.
@@ -1228,6 +1265,17 @@ class InferenceManager:
             for name, value in inputs.items():
                 if isinstance(value, torch.Tensor):
                     batch_dict[name] = self._to_exe_device(value[slice_tuple])
+                elif isinstance(value, MixedRadixColCache):
+                    if value.is_populated():
+                        # use_cache mode: slice the populated cache along batch dims
+                        # and move to execution device
+                        batch_dict[name] = value[slice_tuple].to(self.exe_device)
+                    else:
+                        # store_cache mode: give each batch a fresh empty wrapper
+                        # that keeps the digit bases
+                        batch_dict[name] = MixedRadixColCache(
+                            bases=list(value.bases), caches=[KVCache() for _ in value.caches]
+                        )
                 elif isinstance(value, KVCache):
                     if name in store_cache_keys:
                         # store_cache mode: forward_fn writes the entries of this
