@@ -356,29 +356,15 @@ def test_row_chunking_limits_rows_per_pass(monkeypatch):
     assert n_rows == [7, 7, 1, 5, 7, 7, 1, 5]
 
 
-def test_derive_row_chunk_size_fits_both_passes():
-    """The derived chunk is the tighter of the column-pass and row-pass limits and shrinks with the budget."""
+def test_derive_row_chunk_size_follows_tf_row_estimate():
+    """The derived row batch inverts the tf_row estimate and shrinks with the row budget."""
     model = TabICL().eval()
-    X = torch.randn(1, 50, 40)
-    config = InferenceConfig()
-    chunk = model._derive_row_chunk_size(X, config)
+    X = torch.randn(4, 1, 1600)
+    chunk = model._derive_row_chunk_size(X, InferenceConfig())
+    assert chunk == 23
 
-    col = model.col_embedder
-    S = X.shape[2] + col.reserve_cls_tokens
-    g = col.feature_group_size if col.feature_group else 1
-    target = config.ROW_CONFIG.memory_budget_mb
-    expected = min(
-        MemoryEstimator.estimate_max_seq_len(
-            batch_size=S, target_memory=target, enc_name="tf_col", include_inputs=True, in_dim=g
-        ),
-        MemoryEstimator.estimate_batch_size(
-            seq_len=S, target_memory=target, enc_name="tf_row", include_inputs=True, in_dim=col.embed_dim
-        ),
-    )
-    assert chunk == max(1, expected)
-
-    smaller = model._derive_row_chunk_size(X, InferenceConfig(ROW_CONFIG={"memory_budget_mb": 128.0}))
-    assert 1 <= smaller <= chunk
+    smaller = model._derive_row_chunk_size(X, InferenceConfig(ROW_CONFIG={"memory_budget_mb": 512.0}))
+    assert smaller == 9
 
 
 @pytest.mark.parametrize("case", ["mixed_radix", "feature_shuffles", "embed_with_test"])

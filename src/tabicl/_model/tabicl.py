@@ -548,28 +548,20 @@ class TabICL(nn.Module):
         )
 
     def _derive_row_chunk_size(self, X: Tensor, inference_config: InferenceConfig) -> int:
-        """Largest row chunk whose estimated peak memory fits ``memory_budget_mb``.
+        """Largest row batch whose estimated memory fits ``ROW_CONFIG.memory_budget_mb``.
 
-        Each chunk runs the column-module pass on an input of batch ``B * S``
-        and sequence length ``chunk``, and the row-module pass on an input of
-        batch ``B * chunk`` and sequence length ``S``, where ``B`` is the
-        number of tables and ``S`` the number of tokens per row. The chunk is
-        the smaller of the two inverted estimates.
+        The row-module pass runs on an input of batch ``B * chunk`` and
+        sequence length ``S``, where ``B`` is the number of tables and ``S``
+        the number of tokens per row; the chunk inverts that estimate. Within
+        each row batch the column-module pass column-batches its input under
+        its own budget, ``COL_CONFIG.memory_budget_mb``.
         """
         B, _, H = X.shape
         col_embedder = self.col_embedder
         S = H + col_embedder.reserve_cls_tokens
-        g = col_embedder.feature_group_size if col_embedder.feature_group else 1
         E = col_embedder.embed_dim
         target = inference_config.ROW_CONFIG.memory_budget_mb
 
-        chunk_col = MemoryEstimator.estimate_max_seq_len(
-            batch_size=B * S,
-            target_memory=target,
-            enc_name="tf_col",
-            include_inputs=True,
-            in_dim=g,
-        )
         bs_row = MemoryEstimator.estimate_batch_size(
             seq_len=S,
             target_memory=target,
@@ -577,8 +569,7 @@ class TabICL(nn.Module):
             include_inputs=True,
             in_dim=E,
         )
-        chunk_row = max(1, bs_row // B)
-        return max(1, min(chunk_col, chunk_row))
+        return max(1, bs_row // B)
 
     def _can_chunk_rows(self, y_train: Tensor, embed_with_test: bool = False) -> bool:
         """Whether the rows of this input can be embedded independently of each other.
