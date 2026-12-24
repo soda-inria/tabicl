@@ -16,7 +16,7 @@ from tqdm.auto import tqdm
 import torch
 from torch import Tensor
 
-from .kv_cache import KVCache, MixedRadixColCache
+from .kv_cache import KVCache, KVCacheBatchWriter, MixedRadixColCache
 from .attention import flash_attn3_toggle
 from .inference_config import _OFFLOAD_ERROR, _OFFLOAD_TIERS
 from .._torch_devices import resolve_torch_device
@@ -1058,10 +1058,12 @@ class InferenceManager:
                 f"(repeat={output_repeat}), device budget: {budget_mb / 1024:.2f}GB"
             )
 
+        # Mixed-radix caches are filled batch by batch through fresh wrappers,
+        # so their entries are copied into the cache of the whole pass.
         store_cache_keys = {
             name
             for name, v in inputs.items()
-            if isinstance(v, (KVCache, MixedRadixColCache)) and not v.is_populated()
+            if isinstance(v, MixedRadixColCache) and not v.is_populated()
         }
 
         # Single batch case
@@ -1112,7 +1114,8 @@ class InferenceManager:
         for batch_dict, indices in batch_iterator:
             out = self._run_forward(forward_fn, batch_dict)
 
-            # Each batch fills a fresh KVCache, so copy its entries into the pre-allocated one.
+            # Mixed-radix batches fill a fresh wrapper, so copy its digit caches
+            # into the cache of the whole pass.
             for cache_key in store_cache_keys:
                 batch_cache = batch_dict[cache_key]
                 if batch_cache.is_populated():
@@ -1254,26 +1257,34 @@ class InferenceManager:
                 dim_slices.append(slice(start, end))
             slices.append(dim_slices)
 
+        # Caches that are empty before the first batch are in store_cache mode
+        store_cache_keys = {name for name, v in inputs.items() if isinstance(v, KVCache) and not v.is_populated()}
+
         for slice_tuple in itertools.product(*slices):
             batch_dict: Dict[str, Any] = {}
             for name, value in inputs.items():
                 if isinstance(value, torch.Tensor):
                     batch_dict[name] = self._to_exe_device(value[slice_tuple])
-                elif isinstance(value, (KVCache, MixedRadixColCache)):
+                elif isinstance(value, MixedRadixColCache):
                     if value.is_populated():
                         # use_cache mode: slice the populated cache along batch dims
                         # and move to execution device
                         batch_dict[name] = value[slice_tuple].to(self.exe_device)
-                    elif isinstance(value, MixedRadixColCache):
+                    else:
                         # store_cache mode: give each batch a fresh empty wrapper
                         # that keeps the digit bases
                         batch_dict[name] = MixedRadixColCache(
                             bases=list(value.bases), caches=[KVCache() for _ in value.caches]
                         )
+                elif isinstance(value, KVCache):
+                    if name in store_cache_keys:
+                        # store_cache mode: forward_fn writes the entries of this
+                        # batch directly into the cache of the whole forward pass
+                        batch_dict[name] = KVCacheBatchWriter(value, slice_tuple, tuple(batch_dims))
                     else:
-                        # store_cache mode: give each batch a fresh empty cache and
-                        # forward_fn will populate it in-place
-                        batch_dict[name] = KVCache()
+                        # use_cache mode: slice the populated cache along batch dims
+                        # and move to execution device
+                        batch_dict[name] = value[slice_tuple].to(self.exe_device)
                 else:
                     batch_dict[name] = value
             yield batch_dict, slice_tuple

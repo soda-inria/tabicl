@@ -111,6 +111,10 @@ class KVCache:
         """
         return any(entry.is_valid() for entry in self.kv.values())
 
+    def store(self, idx: int, key: Tensor, value: Tensor) -> None:
+        """Store the key and value projections of layer ``idx``."""
+        self.kv[idx] = KVCacheEntry(key=key, value=value)
+
     def __getitem__(self, indices) -> KVCache:
         """Slice all entries along batch dimensions.
 
@@ -139,6 +143,9 @@ class KVCache:
     def concat(caches: List[KVCache], dim: int = 0) -> KVCache:
         """Concatenate multiple KVCache objects along a dimension.
 
+        Each entry is removed from ``caches`` once it is merged, so that the
+        cache is not held twice. ``caches`` are empty afterwards.
+
         Parameters
         ----------
         caches : List[KVCache]
@@ -157,7 +164,7 @@ class KVCache:
             all_indices.update(cache.kv.keys())
         merged_kv = {}
         for idx in sorted(all_indices):
-            entries = [cache.kv[idx] for cache in caches if idx in cache.kv]
+            entries = [cache.kv.pop(idx) for cache in caches if idx in cache.kv]
             merged_kv[idx] = KVCacheEntry.concat(entries, dim=dim)
         return KVCache(kv=merged_kv)
 
@@ -242,6 +249,37 @@ class MixedRadixColCache:
         assert len(self.caches) == len(reference.caches), "MixedRadixColCache digit counts differ."
         for target, ref_cache in zip(self.caches, reference.caches):
             target.preallocate(ref_cache, batch_shape, device=device, dtype=dtype)
+
+
+@dataclass
+class KVCacheBatchWriter:
+    """Stores the cache entries of one batch into the cache of the whole forward pass.
+
+    Passed in place of an empty ``KVCache`` when a forward pass that stores a
+    cache runs in several batches.
+
+    Attributes
+    ----------
+    cache : KVCache
+        Cache of the whole forward pass. Its tensors are allocated on the first write.
+
+    indices : tuple
+        Position of the batch along the batch dimensions.
+
+    batch_shape : tuple
+        Batch dimensions of the whole forward pass.
+    """
+
+    cache: KVCache
+    indices: tuple
+    batch_shape: tuple
+
+    def store(self, idx: int, key: Tensor, value: Tensor) -> None:
+        """Write the key and value projections of layer ``idx`` at ``indices``."""
+        layer = KVCache(kv={idx: KVCacheEntry(key=key, value=value)})
+        if idx not in self.cache.kv:
+            self.cache.preallocate(layer, self.batch_shape, device=key.device)
+        self.cache[self.indices] = layer
 
 
 @dataclass
@@ -380,6 +418,8 @@ class TabICLCache:
     @staticmethod
     def concat(caches: List[TabICLCache], dim: int = 0) -> TabICLCache:
         """Concatenate multiple TabICLCache objects along the batch dimension.
+
+        The ``col_cache`` and ``icl_cache`` of ``caches`` are empty afterwards.
 
         Parameters
         ----------
