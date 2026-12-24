@@ -4,7 +4,6 @@ import os
 import sys
 
 import torch
-import pytest
 
 # Make the tests/ directory importable so test modules can do `from conftest import ...`
 sys.path.insert(0, os.path.dirname(__file__))

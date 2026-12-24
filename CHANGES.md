@@ -1,6 +1,69 @@
 2.3.0
 =====
 
+Behavior Changes
+----------------
+
+- Automated fallbacks on memory depletion are gone, replaced by better defaults
+  and by an improved API for tuning compute parameters, so that users can
+  optimize the compute-time/memory tradeoff for their particular workload and
+  environment if needed. A run offloads the outputs to the tier that
+  `offload_mode` selects, sizes its batches from `memory_budget_mb` and will
+  fail if system resources are insufficient for this configuration.
+
+API changes
+-----------
+
+-  The top-level parameter `offload_mode` of `TabICLClassifier` and
+  `TabICLRegressor` now defaults to `None`. It accepts the names `"cpu"` and
+  `"disk"`. `None` (the default) keeps outputs on the execution device, `"cpu"`
+  in host memory and `"disk"` in a file-backed memory mapping. A spelling with a
+  different case or surrounding whitespace (`"CPU"`, `" disk "`) is accepted with
+  a `DeprecationWarning` that names the standard spelling, and the next release
+  will accept the standard spelling only.
+
+- `offload_mode="auto"`, `offload_mode="gpu"` and `offload_mode=False` are
+  deprecated aliases for no offloading, exactly as `None` is, and
+  `offload_mode=True` is a deprecated alias for `"cpu"`. Each one emits a
+  `DeprecationWarning` naming the value to pass instead, `None` for the first
+  three and `"cpu"` for `True`. The next release will remove them.
+
+- On a CPU execution device, `"cpu"`, `"gpu"`, `"auto"`, `True`, `False` and
+  their case or whitespace variants behave as `None` and emit a
+  `DeprecationWarning`, and the next release will raise an error on a CPU
+  execution device for them. Each keeps its meaning on an accelerator.
+
+- `offload_mode="disk"` can now also run on a CPU execution device. It requires
+  `disk_offload_dir`.
+
+- `memory_budget_mb` is a new top-level parameter of `TabICLClassifier` and
+  `TabICLRegressor`, defaulting to `1024`. It sets the target memory budget in
+  MB for auto-batching at every inference stage. Each stage sizes its batches
+  from a best-effort estimate of the working memory it needs, so a smaller
+  budget produces more, smaller batches. It is a best-effort estimate: it can
+  overshoot the allocation target or be too conservative, users can optimize
+  the compute-time/memory tradeoff by tuning the value for their workload and
+  device if necessary. The budget covers the transient activations of the
+  transformers during inference, not their outputs. Those can be moved to
+  another storage with `offload_mode`, taking further pressure off device
+  memory.
+
+- A sequence whose single element is estimated to exceed `memory_budget_mb` runs in
+  one-element batches and emits a `RuntimeWarning`.
+
+Inference config details
+------------------------
+
+- The same API changes apply to the advanced per-stage configuration possible
+  with `inference_config`, which always takes precedence.
+
+- Seven configuration options in `inference_config` are deprecated and have no
+  effect: `min_batch_size`, `safety_factor`, `unified_memory_safety_factor`,
+  `auto_offload_threshold`, `cpu_safety_factor`, `disk_min_free_mb` and
+  `disk_safety_factor`. A configuration that sets one emits a
+  `DeprecationWarning` and discards the value. The next release will remove the
+  options and will reject a configuration that sets one.
+
 Performance
 -----------
 
@@ -71,8 +134,8 @@ New features
   the v2 recipe enables it for stages 2 and 3 only). The cuDNN SDPA backend is now
   automatically disabled during training (slower than Flash Attention on Hopper). `--dtype` now
   supports `bfloat16` in addition to `float16`/`float32`; the GradScaler is only enabled when the
-  computation graph contains a float16 path (either float16, 
-  or float32 with FlashAttention-3 enabled since it runs in float16 then). 
+  computation graph contains a float16 path (either float16,
+  or float32 with FlashAttention-3 enabled since it runs in float16 then).
   All CLI defaults reproduce the TabICLv1 model
   configuration; resuming a run re-seeds the data stream with the current step.
   ([PR#135](https://github.com/soda-inria/tabicl/pull/135))
