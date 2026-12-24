@@ -208,7 +208,7 @@ def test_discard_output_still_fills_cache(monkeypatch):
     features = torch.randn(2, 3, 5, 1)
 
     def forward_fn(features, cache):
-        cache.kv[0] = KVCacheEntry(key=features.unsqueeze(-3), value=features.unsqueeze(-3))
+        cache.store(0, features.unsqueeze(-3), features.unsqueeze(-3))
         return features.expand(-1, -1, -1, 4)
 
     cache = KVCache()
