@@ -212,7 +212,9 @@ class RowInteraction(nn.Module):
 
         return representations  # (B, T, C*E)
 
-    def _inference_forward(self, embeddings: Tensor, mgr_config: MgrConfig = None) -> Tensor:
+    def _inference_forward(
+        self, embeddings: Tensor, mgr_config: MgrConfig = None, auto_batch: bool = True
+    ) -> Tensor:
         """Transform feature embeddings into row representations for inference.
 
         Parameters
@@ -227,6 +229,10 @@ class RowInteraction(nn.Module):
 
         mgr_config : MgrConfig, default=None
             Configuration for InferenceManager.
+
+        auto_batch : bool, default=True
+            Whether the manager sizes its batches from the memory budget. Set to
+            False when the caller has already sized the input to fit the budget.
 
         Returns
         -------
@@ -247,7 +253,9 @@ class RowInteraction(nn.Module):
             embeddings = embeddings.detach()
         embeddings[:, :, : self.num_cls] = cls_tokens.to(embeddings.device)
         representations = self.inference_mgr(
-            self._aggregate_embeddings, inputs=OrderedDict([("embeddings", embeddings)])
+            self._aggregate_embeddings,
+            inputs=OrderedDict([("embeddings", embeddings)]),
+            auto_batch=auto_batch,
         )
 
         return representations  # (B, T, C*E)
@@ -285,7 +293,13 @@ class RowInteraction(nn.Module):
         )
         return out.tensor if isinstance(out, DiskTensor) else out
 
-    def forward(self, embeddings: Tensor, d: Optional[Tensor] = None, mgr_config: MgrConfig = None) -> Tensor:
+    def forward(
+        self,
+        embeddings: Tensor,
+        d: Optional[Tensor] = None,
+        mgr_config: MgrConfig = None,
+        auto_batch: bool = True,
+    ) -> Tensor:
         """Transform feature embeddings into row representations.
 
         Parameters
@@ -304,6 +318,11 @@ class RowInteraction(nn.Module):
         mgr_config : MgrConfig, default=None
             Configuration for InferenceManager. Used only in inference mode.
 
+        auto_batch : bool, default=True
+            Whether the manager sizes its batches from the memory budget. Used
+            only in inference mode; set to False when the caller has already
+            sized the input to fit the budget.
+
         Returns
         -------
         Tensor
@@ -313,6 +332,6 @@ class RowInteraction(nn.Module):
         if self.training:
             representations = self._train_forward(embeddings, d)
         else:
-            representations = self._inference_forward(embeddings, mgr_config)
+            representations = self._inference_forward(embeddings, mgr_config, auto_batch=auto_batch)
 
         return representations  # (B, T, C*E)

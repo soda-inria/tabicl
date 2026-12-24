@@ -3,7 +3,9 @@ from typing import Optional, List, Union, Literal
 
 import torch
 from torch import nn, Tensor
+from tqdm.auto import tqdm
 
+from .._torch_devices import resolve_torch_device
 from .embedding import ColEmbedding
 from .interaction import RowInteraction
 from .learning import ICLearning
@@ -414,6 +416,7 @@ class TabICL(nn.Module):
         assert col_cache.is_populated(), "The column embedding cache must be populated before chunking."
 
         T = X.shape[1]
+        B, _, H = X.shape
         if feature_shuffles is not None and not self.col_embedder.feature_group:
             # The columns of the first table are embedded and permuted for the others
             X = X[:1]
@@ -424,8 +427,8 @@ class TabICL(nn.Module):
         train_size = 0 if y_train is None else y_train.shape[1]
         # The outputs of a chunk stay on the execution device. Only the
         # representations of all rows go to the storage tier of ROW_CONFIG.
-        col_chunk_config = MgrConfig(**inference_config.COL_CONFIG).update({"offload": None})
-        row_chunk_config = MgrConfig(**inference_config.ROW_CONFIG).update({"offload": None})
+        col_chunk_config = MgrConfig(**inference_config.COL_CONFIG).update({"offload": None, "verbose": False})
+        row_chunk_config = MgrConfig(**inference_config.ROW_CONFIG).update({"offload": None, "verbose": False})
 
         def chunk_representations(start: int, end: int, y_chunk: Optional[Tensor]) -> Tensor:
             embeddings = self.col_embedder.forward_with_cache(
@@ -439,32 +442,76 @@ class TabICL(nn.Module):
             if feature_shuffles is not None:
                 embeddings = self.col_embedder.apply_feature_shuffles(embeddings[0].transpose(0, 1), feature_shuffles)
                 embeddings = embeddings.transpose(1, 2)  # (B, chunk, H+C, E)
-            chunk_repr = self.row_interactor(embeddings, mgr_config=row_chunk_config)  # (B, chunk, C*E)
+            chunk_repr = self.row_interactor(
+                embeddings, mgr_config=row_chunk_config, auto_batch=False
+            )  # (B, chunk, C*E)
             del embeddings
             return chunk_repr
 
-        # The first chunk fixes the batch size and dtype of the full output.
+        # The first batch fixes the batch size and dtype of the full output.
         first_end = min(row_chunk_size, train_size) if train_size > 0 else min(row_chunk_size, T)
-        if inference_config.ROW_CONFIG.get("verbose", False):
-            num_chunks = (
-                1
-                + len(range(first_end, train_size, row_chunk_size))
-                + len(range(max(first_end, train_size), T, row_chunk_size))
-            )
-            print(f"Row chunks: chunk size {row_chunk_size}, {num_chunks} chunks over {T} rows")
-        first_repr = chunk_representations(0, first_end, y_train[:, :first_end] if train_size > 0 else None)
-        representations = self.row_interactor.allocate_representations(
-            first_repr.shape[0], T, first_repr.dtype, mgr_config=inference_config.ROW_CONFIG
+        num_batches = (
+            1
+            + len(range(first_end, train_size, row_chunk_size))
+            + len(range(max(first_end, train_size), T, row_chunk_size))
         )
-        representations[:, :first_end] = first_repr
-        del first_repr
+        verbose = inference_config.ROW_CONFIG.get("verbose", False)
+        if verbose:
+            # The row batches are sized to fit the memory budget already, so
+            # report that plan in the lines the manager prints for an
+            # auto-batched pass.
+            budget_mb = inference_config.ROW_CONFIG.memory_budget_mb
+            group = self.col_embedder.feature_group
+            num_cols = H
+            if group:
+                size = self.col_embedder.feature_group_size
+                mode = "same" if group is True else group
+                if mode != "same":
+                    num_cols = (H + (size - H % size) % size) // size
+            seq_len = num_cols + self.col_embedder.reserve_cls_tokens
+            out_dim = self.row_interactor.num_cls * self.row_interactor.embed_dim
+            # The manager reports the input tensor's dtype, which the column
+            # embedder emits in the autocast dtype while use_amp is on.
+            if inference_config.COL_CONFIG.get("use_amp", True):
+                device = resolve_torch_device(inference_config.COL_CONFIG.get("device"))
+                repr_dtype = torch.get_autocast_dtype(device.type)
+            else:
+                repr_dtype = X.dtype
+            output_mb = torch.tensor([], dtype=repr_dtype).element_size() * B * T * out_dim / (1024 * 1024)
+            offload = inference_config.ROW_CONFIG.get("offload")
+            mode_name = "none" if offload is None else offload.upper()
+            print(
+                f"\nBatch memory budget: {budget_mb / 1024:.2f}GB ({budget_mb:.0f}MB static budget), "
+                f"seq_len: {seq_len}, estimated batch size for tf_row: {B * row_chunk_size}"
+            )
+            print(
+                f"Offload request: mode={mode_name}, output size: {output_mb / 1024:.2f}GB "
+                f"(repeat=1), device budget: {budget_mb / 1024:.2f}GB"
+            )
+            print(f"Row batches: batch size {row_chunk_size}, {num_batches} batches over {T} rows")
 
-        for start in range(first_end, train_size, row_chunk_size):
-            end = min(start + row_chunk_size, train_size)
-            representations[:, start:end] = chunk_representations(start, end, y_train[:, start:end])
-        for start in range(max(first_end, train_size), T, row_chunk_size):
-            end = min(start + row_chunk_size, T)
-            representations[:, start:end] = chunk_representations(start, end, None)
+        def row_batches():
+            yield 0, first_end, y_train[:, :first_end] if train_size > 0 else None
+            for start in range(first_end, train_size, row_chunk_size):
+                end = min(start + row_chunk_size, train_size)
+                yield start, end, y_train[:, start:end]
+            for start in range(max(first_end, train_size), T, row_chunk_size):
+                end = min(start + row_chunk_size, T)
+                yield start, end, None
+
+        batches = row_batches()
+        if verbose:
+            batches = tqdm(batches, total=num_batches, desc="Processing tf_row", unit="batch")
+
+        representations = None
+        for start, end, y_batch in batches:
+            batch_repr = chunk_representations(start, end, y_batch)
+            if representations is None:
+                representations = self.row_interactor.allocate_representations(
+                    batch_repr.shape[0], T, batch_repr.dtype, mgr_config=inference_config.ROW_CONFIG
+                )
+            representations[:, start:end] = batch_repr
+            del batch_repr
 
         return representations
 
