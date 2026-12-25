@@ -414,8 +414,9 @@ class TabICLRegressor(RegressorMixin, TabICLBaseEstimator):
 
         X, y = validate_data(self, X, y, dtype=None, skip_check_array=True)
 
-        # Ensure y is numeric
-        y = np.asarray(y, dtype=np.float32)
+        # Ensure y is numeric. Keep float64 until the target is standardized: float32 cannot tell
+        # apart targets that are large compared to their spread.
+        y = np.asarray(y, dtype=np.float64)
 
         # Warn and flatten 2D column-vector y
         if y.ndim == 2 and y.shape[1] == 1:
@@ -767,21 +768,14 @@ class TabICLRegressor(RegressorMixin, TabICLBaseEstimator):
         # Concatenate across ensemble members and apply inverse transform
         final_results = {}
         for key in output_type:
-            arr = np.concatenate(results[key], axis=0)
-            n_estimators = arr.shape[0]
-            n_samples = arr.shape[1]
+            # (n_estimators, n_samples) or, for quantiles, (n_estimators, n_samples, n_quantiles)
+            avg = np.mean(np.concatenate(results[key], axis=0), axis=0).astype(np.float64)
 
             if key == "variance":
                 # Var(scale * z + mean) = scale**2 * Var(z)
-                arr = arr * self.y_scaler_.scale_[0] ** 2
-            elif arr.ndim == 2:
-                # mean or median: (n_estimators, n_samples)
-                arr = self.y_scaler_.inverse_transform(arr.reshape(-1, 1)).reshape(n_estimators, n_samples)
+                final_results[key] = avg * self.y_scaler_.scale_[0] ** 2
             else:
-                # quantiles: (n_estimators, n_samples, n_quantiles)
-                n_quantiles = arr.shape[2]
-                arr = self.y_scaler_.inverse_transform(arr.reshape(-1, 1)).reshape(n_estimators, n_samples, n_quantiles)
-            final_results[key] = np.mean(arr, axis=0)
+                final_results[key] = self.y_scaler_.inverse_transform(avg.reshape(-1, 1)).reshape(avg.shape)
 
         if self.n_jobs is not None:
             torch.set_num_threads(old_n_threads)

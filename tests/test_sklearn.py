@@ -104,3 +104,20 @@ def test_regression_variance_target_transform(scale, shift):
     for prediction in (original, transformed):
         assert np.all(np.isfinite(prediction["variance"]))
         assert np.all(prediction["variance"] >= 0)
+
+
+@pytest.mark.parametrize("shift", [1e8, 1.7e9])
+def test_regression_target_with_large_offset(shift):
+    """Adding a constant to the target only adds it to the predictions, however large it is."""
+    X, y = make_regression(n_samples=50, n_features=5, noise=10.0, random_state=0)
+    X_train, X_test, y_train = X[:40], X[40:], y[:40]
+    reg = TabICLRegressor(n_estimators=2, device="cpu", random_state=0, **model_path("regressor"))
+    output_type = ["mean", "median", "variance", "quantiles"]
+
+    expected = reg.fit(X_train, y_train).predict(X_test, output_type=output_type)
+    shifted = reg.fit(X_train, y_train + shift).predict(X_test, output_type=output_type)
+
+    atol = 1e-3 * y_train.std()
+    for key in ("mean", "median", "quantiles"):
+        assert_allclose(shifted[key] - shift, expected[key], rtol=0, atol=atol)
+    assert_allclose(shifted["variance"], expected["variance"], rtol=1e-3)
