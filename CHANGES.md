@@ -64,6 +64,14 @@ Inference config details
   `DeprecationWarning` and discards the value. The next release will remove the
   options and will reject a configuration that sets one.
 
+Bug fixes
+---------
+
+- Keep regression targets in float64 until they are standardized, and scale predictions back in
+  float64. Targets that are large compared to their spread, such as timestamps, lost most of their
+  distinct values in float32. `TabICLRegressor.predict` now returns float64.
+  ([PR#218](https://github.com/soda-inria/tabicl/pull/218))
+
 Performance
 -----------
 
