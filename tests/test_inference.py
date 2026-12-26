@@ -2,7 +2,7 @@
 
 CUDA, XPU and MPS share one inference path, and CPU runs the same batching loop.
 
-CUDA and XPU expose async copy primitives, while MPS does not.
+CUDA and XPU use async copies, while MPS copies synchronously.
 
 Other devices backends should still work, but will fall back to synchronous
 copies with a warning if they don't expose all the required primitives.
@@ -155,9 +155,18 @@ def test_async_copy_manager_falls_back_to_sync_without_async_primitives(monkeypa
     )
 
 
+def test_async_copy_manager_skips_mps_stream_even_when_available(monkeypatch):
+    """Exercise stream selection on CPU with a stream-capable MPS backend."""
+    monkeypatch.setattr(torch.mps, "is_available", lambda: True, raising=False)
+    monkeypatch.setattr(torch.mps, "Stream", lambda device: object(), raising=False)
+
+    manager = AsyncCopyManager(device=torch.device("mps"))
+    assert manager._copy_stream is None
+
+
 @pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS not available")
 def test_async_copy_manager_mps_sync_fallback_is_silent():
-    """MPS has no D2H streams; sync fallback must not warn."""
+    """The expected synchronous copy on MPS must not warn."""
     manager = AsyncCopyManager(device=torch.device("mps"))
     src = torch.ones((4,), dtype=torch.float32, device="mps")
     dst = torch.zeros((4,), dtype=torch.float32)

@@ -413,8 +413,8 @@ class AsyncCopyManager:
 
     Notes
     -----
-    - Uses async copy when backend stream/event APIs are available
-    - Falls back to sync copy for backends without async stream support
+    - Uses async copy with compatible backend stream/event APIs
+    - Falls back to sync copy on MPS and backends without async stream support
     - Pending copies are automatically drained when max_pending is reached
     - Call ``drain_all()`` to ensure all copies complete before using the data
     """
@@ -430,10 +430,10 @@ class AsyncCopyManager:
         is_available = getattr(self._backend_api, "is_available", None)
         backend_available = callable(is_available) and is_available() if self._backend_api is not None else False
 
-        # Create dedicated copy stream when backend exposes stream/event primitives.
+        # MPS can expose Stream, but its current_stream() takes no device argument.
         self._copy_stream: Optional[Any] = None
         stream_ctor = getattr(self._backend_api, "Stream", None)
-        if backend_available and callable(stream_ctor):
+        if backend_name != "mps" and backend_available and callable(stream_ctor):
             try:
                 self._copy_stream = stream_ctor(device=device)
             except Exception:
@@ -447,8 +447,7 @@ class AsyncCopyManager:
     def _warn_sync_fallback(self, reason: str) -> None:
         """Warn once per manager when async copy is unavailable for this backend.
 
-        MPS has no stream/event D2H APIs, so the sync fallback is expected and
-        stays silent there. Unexpected backends still warn once.
+        Synchronous copies are expected on MPS. Other backends warn once.
         """
         if self._warned_sync_fallback:
             return
