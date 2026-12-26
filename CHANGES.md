@@ -64,6 +64,14 @@ Inference config details
   `DeprecationWarning` and discards the value. The next release will remove the
   options and will reject a configuration that sets one.
 
+Bug fixes
+---------
+
+- Fix `FinetunedTabICLClassifier.fit` crashing in the middle of training when a class has only a
+  few samples and the data is split into chunks. A class that a chunk misses or has only once no
+  longer raises an error, and every class of the query is also in the context.
+  ([PR#219](https://github.com/soda-inria/tabicl/pull/219))
+
 Performance
 -----------
 

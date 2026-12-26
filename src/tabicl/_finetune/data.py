@@ -135,15 +135,31 @@ def _split_ctx_query(
     seed: int,
     stratify: bool,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Return ``(context_idx, query_idx)`` into the chunk for a single split."""
+    """Return ``(context_idx, query_idx)`` into the chunk for a single split.
+
+    With ``stratify``, every class of the query is also in the context, because the model can only
+    predict classes that it sees there.
+    """
     n = len(y_chunk)
-    query_size = max(1, min(query_size, n - 1))
-    splitter_cls = StratifiedShuffleSplit if stratify else ShuffleSplit
-    splitter = splitter_cls(n_splits=1, test_size=query_size, random_state=seed)
+    if not stratify:
+        splitter = ShuffleSplit(n_splits=1, test_size=max(1, min(query_size, n - 1)), random_state=seed)
+        return next(splitter.split(np.zeros((n, 1))))
+
+    # StratifiedShuffleSplit rejects classes with a single sample: keep those for the context.
+    _, class_idx, counts = np.unique(y_chunk, return_inverse=True, return_counts=True)
+    is_single = counts[class_idx] == 1
+    single_idx, split_idx = np.flatnonzero(is_single), np.flatnonzero(~is_single)
+
+    query_size = max(1, min(query_size, len(split_idx) - 1))
+    splitter = StratifiedShuffleSplit(n_splits=1, test_size=query_size, random_state=seed)
     # StratifiedShuffleSplit.split only uses X for its length — pass a dummy.
-    dummy_X = np.zeros((n, 1))
-    ctx_idx, qry_idx = next(splitter.split(dummy_X, y_chunk))
-    return ctx_idx, qry_idx
+    ctx_idx, qry_idx = next(splitter.split(np.zeros((len(split_idx), 1)), y_chunk[split_idx]))
+    ctx_idx, qry_idx = split_idx[ctx_idx], split_idx[qry_idx]
+
+    # All samples of a small class can land in the query: move one of them to the context.
+    qry_classes, first = np.unique(y_chunk[qry_idx], return_index=True)
+    moved = first[~np.isin(qry_classes, y_chunk[ctx_idx])]
+    return np.concatenate([ctx_idx, single_idx, qry_idx[moved]]), np.delete(qry_idx, moved)
 
 
 def _build_ensemble_generator(
@@ -190,8 +206,10 @@ def _build_meta_batch(
     """
     split_seed = epoch_seed + chunk_idx * 7919  # prime offset to decorrelate chunks
     if classification:
-        n_classes = int(y_chunk.max()) + 1
-        query_size = max(query_size, n_classes)
+        # A chunk can miss rare classes of the dataset: number the ones it has from 0 to K-1, as
+        # the class shuffles expect.
+        classes, y_chunk = np.unique(y_chunk, return_inverse=True)
+        query_size = max(query_size, len(classes))
     ctx_idx, qry_idx = _split_ctx_query(y_chunk, query_size=query_size, seed=split_seed, stratify=classification)
 
     X_ctx = X_chunk[ctx_idx]
