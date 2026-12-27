@@ -64,13 +64,18 @@ Inference config details
   `DeprecationWarning` and discards the value. The next release will remove the
   options and will reject a configuration that sets one.
 
+Performance
+-----------
+
+- Lower the peak device memory of `fit` with `kv_cache=True`: parts of the cache are no longer held
+  twice while it is built. ([PR#203](https://github.com/soda-inria/tabicl/pull/203))
+
 Bug fixes
 ---------
 
 - Fix `TabICLUnsupervised` densities and samples depending on the units of a numerical column, and
   missing numerical values contributing to the score in `score_samples`. Scores of numerical
   columns whose standard deviation is not 1 change. ([PR#212](https://github.com/soda-inria/tabicl/pull/212))
-
 
 2.2.1
 =====
