@@ -249,21 +249,29 @@ class TabICLForecaster:
         - Only covariates present in both ``context_tsdf`` and ``future_tsdf``
           will be used.
         - Context is automatically sliced to ``max_context_length`` if longer.
+        - Rows may be given in any time order. The result lists the items in the
+          order of ``context_tsdf`` and the rows of each item in the order of
+          ``future_tsdf``.
         - Missing values in context are handled automatically.
         """
         if quantiles is None:
             quantiles = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]
 
-        # Preprocess
-        context_tsdf = self._prepare_context(context_tsdf)
-        future_tsdf = self._prepare_future(future_tsdf)
+        # Preprocess. Slicing and featurization depend on the row order.
+        item_ids = context_tsdf.item_ids
+        context_tsdf = self._prepare_context(context_tsdf.sort_index())
+        future_order = future_tsdf.index.to_frame(index=False).sort_values(["item_id", "timestamp"]).index
+        future_tsdf = self._prepare_future(future_tsdf.iloc[future_order])
         context_tsdf, future_tsdf = self._align_covariates(context_tsdf, future_tsdf)
 
         # Featurization
         context_tsdf, future_tsdf = self.feature_transformer.transform(context_tsdf, future_tsdf)
 
-        # Prediction
-        return self.predictor.predict(train_tsdf=context_tsdf, test_tsdf=future_tsdf, quantiles=quantiles)
+        # Prediction, in the row order of the caller
+        future_tsdf = future_tsdf.iloc[np.argsort(future_order)]
+        predictions = self.predictor.predict(train_tsdf=context_tsdf, test_tsdf=future_tsdf, quantiles=quantiles)
+
+        return predictions.loc[item_ids]
 
     def predict_df(
         self,
