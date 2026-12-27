@@ -64,12 +64,17 @@ Inference config details
   `DeprecationWarning` and discards the value. The next release will remove the
   options and will reject a configuration that sets one.
 
+Performance
+-----------
+
+- Lower the peak device memory of `fit` with `kv_cache=True`: parts of the cache are no longer held
+  twice while it is built. ([PR#203](https://github.com/soda-inria/tabicl/pull/203))
+
 Bug fixes
 ---------
 
 - Fix `TypeError` in `fit` for string columns of a pandas DataFrame that hold
   `pd.NA`, for example after `DataFrame.convert_dtypes()`. ([PR#217](https://github.com/soda-inria/tabicl/pull/217))
-
 
 2.2.1
 =====
