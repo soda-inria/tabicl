@@ -64,12 +64,17 @@ Inference config details
   `DeprecationWarning` and discards the value. The next release will remove the
   options and will reject a configuration that sets one.
 
+Performance
+-----------
+
+- Lower the peak device memory of `fit` with `kv_cache=True`: parts of the cache are no longer held
+  twice while it is built. ([PR#203](https://github.com/soda-inria/tabicl/pull/203))
+
 Bug fixes
 ---------
 
 - Fix `TabICLForecaster` using covariates that are present in only one of the context and future
   data. Such columns are now dropped, as documented. ([PR#213](https://github.com/soda-inria/tabicl/pull/213))
-
 
 2.2.1
 =====
