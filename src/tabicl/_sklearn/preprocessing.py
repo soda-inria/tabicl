@@ -24,6 +24,29 @@ from sklearn.utils.validation import check_is_fitted
 from .sklearn_utils import validate_data
 
 
+def _replace_pd_na(X, positions):
+    """Replace ``pd.NA`` by ``np.nan`` in the DataFrame columns at ``positions``.
+
+    ``OrdinalEncoder`` rejects ``pd.NA`` mixed with strings. Only string and object
+    columns, and categories of these dtypes, are converted.
+    """
+    import pandas as pd
+
+    X = X.copy(deep=False)
+    for pos in positions:
+        column = X.iloc[:, pos]
+        # for a categorical column, the dtype of its categories
+        dtype = getattr(column.dtype, "categories", column).dtype
+        if not pd.api.types.is_string_dtype(dtype):
+            continue
+        values = column.to_numpy(dtype=object, copy=True)
+        is_na = np.array([value is pd.NA for value in values], dtype=bool)
+        if is_na.any():
+            values[is_na] = np.nan
+            X.isetitem(pos, pd.Series(values, index=X.index, dtype=object))
+    return X
+
+
 class TransformToNumerical(TransformerMixin, BaseEstimator):
     """Transform non-numerical data in a DataFrame to numerical representations.
 
@@ -122,6 +145,8 @@ class TransformToNumerical(TransformerMixin, BaseEstimator):
             }
             if dropped_cols:
                 warnings.warn(f"The following columns are not used due to their data type: {dropped_cols}")
+
+            X = _replace_pd_na(X, cat_pos)
 
         self.tfm_.fit(X)
 
