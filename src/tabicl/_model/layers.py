@@ -733,7 +733,7 @@ class InducedSelfAttentionBlock(nn.Module):
             assert train_size is not None, "train_size must be provided when store_cache=True"
             hidden = self.multihead_attn1(ind_vectors, src[..., :train_size, :], src[..., :train_size, :])
             out, k_proj, v_proj = self.multihead_attn2(src, hidden, hidden, need_kv=True)
-            col_cache.kv[block_idx] = KVCacheEntry(key=k_proj, value=v_proj)
+            col_cache.store(block_idx, k_proj, v_proj)
 
         return out
 

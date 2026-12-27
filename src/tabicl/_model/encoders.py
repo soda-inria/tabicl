@@ -8,7 +8,7 @@ from torch.utils.checkpoint import checkpoint
 
 from .rope import RotaryEmbedding
 from .layers import MultiheadAttentionBlock, InducedSelfAttentionBlock
-from .kv_cache import KVCacheEntry, KVCache
+from .kv_cache import KVCache
 
 
 class Encoder(nn.Module):
@@ -202,7 +202,7 @@ class Encoder(nn.Module):
             else:
                 # Compute K/V for training data and store in cache
                 out, k_proj, v_proj = block(q=out, train_size=train_size, rope=self.rope, need_kv=True)
-                icl_cache.kv[layer_idx] = KVCacheEntry(key=k_proj, value=v_proj)
+                icl_cache.store(layer_idx, k_proj, v_proj)
 
         return out
 
