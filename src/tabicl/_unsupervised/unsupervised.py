@@ -611,17 +611,21 @@ class TabICLUnsupervised(BaseEstimator):
         Returns
         -------
         np.ndarray of shape (n_samples,)
-            Log-probability contribution from the quantile distribution.
+            Log-probability density in the original scale (0.0 for NaN
+            observations).
         """
         # predict returns ensemble-averaged quantiles of shape (n_samples, n_q) in the original y-space
         raw_q = torch.from_numpy(est.predict(X_test, output_type="raw_quantiles")).to(est.device_)
-        dist = est.model_.quantile_dist(raw_q)
-        observed_col = torch.from_numpy(observed_col).to(dtype=raw_q.dtype, device=raw_q.device)
+        # the limits of the quantile distribution assume a standardized target
+        loc, scale = est.y_scaler_.mean_[0], est.y_scaler_.scale_[0]
+        dist = est.model_.quantile_dist((raw_q - loc) / scale)
+        observed = torch.from_numpy((observed_col - loc) / scale).to(dtype=raw_q.dtype, device=raw_q.device)
 
         # unsqueeze to (n_samples, 1) so log_prob returns (n_samples, 1) not (n_samples, n_samples)
-        lp = dist.log_prob(observed_col.unsqueeze(-1)).squeeze(-1)  # (n_samples,)
+        lp = dist.log_prob(observed.unsqueeze(-1)).squeeze(-1)  # (n_samples,)
 
-        return lp.cpu().numpy()
+        # change of variables back to the original scale
+        return np.where(np.isnan(observed_col), 0.0, lp.cpu().numpy() - np.log(scale))
 
     def _sample_column(
         self,
@@ -672,7 +676,10 @@ class TabICLUnsupervised(BaseEstimator):
             sampled_col = self._sample_categorical(est.predict_proba(X_test_cond), est.classes_, temperature, rng)
         else:
             raw_q = torch.from_numpy(est.predict(X_test_cond, output_type="raw_quantiles")).to(est.device_)
-            sampled_col = self._sample_numerical(est.model_.quantile_dist(raw_q), temperature, rng)
+            # the limits of the quantile distribution assume a standardized target
+            loc, scale = est.y_scaler_.mean_[0], est.y_scaler_.scale_[0]
+            dist = est.model_.quantile_dist((raw_q - loc) / scale)
+            sampled_col = self._sample_numerical(dist, temperature, rng) * scale + loc
 
         return sampled_col
 
@@ -752,7 +759,7 @@ class TabICLUnsupervised(BaseEstimator):
         Returns
         -------
         np.ndarray of shape (n_samples,)
-            Sampled values in the original y-space.
+            Sampled values on the scale of ``dist``.
         """
         n_samples = dist.quantiles.shape[0]
         device, dtype = dist.quantiles.device, dist.quantiles.dtype
