@@ -243,6 +243,30 @@ class ColEmbedding(nn.Module):
 
         return X  # (B, T, G, size)
 
+    def num_column_tokens(self, num_features: int) -> int:
+        """Number of column tokens per row for an input with ``num_features`` columns.
+
+        Parameters
+        ----------
+        num_features : int
+            Number of columns in the input table.
+
+        Returns
+        -------
+        int
+            Number of column tokens per row, including the ``reserve_cls_tokens``
+            slots reserved for class tokens. Grouping disabled and circular
+            grouping (``feature_group`` ``True`` or ``"same"``) yield one token
+            per column. Padded grouping (``feature_group == "valid"``) yields one
+            token per group of ``feature_group_size`` padded columns.
+        """
+        num_cols = num_features
+        group = self.feature_group
+        if group and group is not True and group != "same":
+            size = self.feature_group_size
+            num_cols = (num_features + (size - num_features % size) % size) // size
+        return num_cols + self.reserve_cls_tokens
+
     def _compute_mixed_radix_bases(self, num_classes: int) -> List[int]:
         """Compute balanced bases for mixed-radix decomposition.
 

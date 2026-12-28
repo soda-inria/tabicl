@@ -460,13 +460,7 @@ class TabICL(nn.Module):
             # Report the row batches of both passes in the lines the manager
             # prints for an auto-batched pass.
             row_budget_mb = inference_config.ROW_CONFIG.get("memory_budget_mb")
-            group = self.col_embedder.feature_group
-            num_cols = H
-            if group:
-                size = self.col_embedder.feature_group_size
-                if group is not True and group != "same":
-                    num_cols = (H + (size - H % size) % size) // size
-            seq_len = num_cols + self.col_embedder.reserve_cls_tokens
+            seq_len = self.col_embedder.num_column_tokens(H)
             out_dim = self.row_interactor.num_cls * self.row_interactor.embed_dim
             # The manager reports the input tensor's dtype, which the column
             # embedder emits in the autocast dtype while use_amp is on.
@@ -562,13 +556,7 @@ class TabICL(nn.Module):
         """
         B, _, H = X.shape
         col_embedder = self.col_embedder
-        tokens = H
-        group = col_embedder.feature_group
-        if group:
-            size = col_embedder.feature_group_size
-            if group is not True and group != "same":
-                tokens = (H + (size - H % size) % size) // size
-        tokens += col_embedder.reserve_cls_tokens
+        tokens = col_embedder.num_column_tokens(H)
         E = col_embedder.embed_dim
         bytes_per_row = B * tokens * E * X.element_size()
         budget_bytes = inference_config.COL_CONFIG.get("memory_budget_mb") * 1024**2
