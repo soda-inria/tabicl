@@ -11,6 +11,7 @@ from .interaction import RowInteraction
 from .learning import ICLearning
 from .quantile_dist import QuantileToDistribution
 from .kv_cache import KVCache, MixedRadixColCache, TabICLCache
+from .inference import MemoryEstimator
 from .inference_config import InferenceConfig, MgrConfig
 
 
@@ -487,10 +488,11 @@ class TabICL(nn.Module):
                 f"Offload request: mode={mode_name}, output size: {output_mb / 1024:.2f}GB "
                 f"(repeat=1), device budget: {row_budget_mb / 1024:.2f}GB"
             )
-            print(
-                f"Row batches: batch size {row_chunk_size}, {num_batches} batches over {T} rows, "
-                f"tf_row re-batches rows inside each batch under the {row_budget_mb:.0f}MB budget"
+            inner_batch_size = MemoryEstimator.estimate_batch_size(
+                seq_len, row_budget_mb, "tf_row", include_inputs=True, in_dim=self.col_embedder.embed_dim
             )
+            inner = min(max(1, inner_batch_size), 50000)
+            print(f"Row batches: batch size {inner}, {num_batches} batches over {T} rows")
             print(f"tf_col row batches: batch size {row_chunk_size}, {num_batches} batches over {T} rows")
 
         def row_batches():
