@@ -459,14 +459,12 @@ class TabICL(nn.Module):
         if verbose:
             # Report the row batches of both passes in the lines the manager
             # prints for an auto-batched pass.
-            budget_mb = inference_config.COL_CONFIG.get("memory_budget_mb")
             row_budget_mb = inference_config.ROW_CONFIG.get("memory_budget_mb")
             group = self.col_embedder.feature_group
             num_cols = H
             if group:
                 size = self.col_embedder.feature_group_size
-                mode = "same" if group is True else group
-                if mode != "same":
+                if group is not True and group != "same":
                     num_cols = (H + (size - H % size) % size) // size
             seq_len = num_cols + self.col_embedder.reserve_cls_tokens
             out_dim = self.row_interactor.num_cls * self.row_interactor.embed_dim
@@ -480,19 +478,18 @@ class TabICL(nn.Module):
             output_mb = torch.tensor([], dtype=repr_dtype).element_size() * B * T * out_dim / (1024 * 1024)
             offload = inference_config.ROW_CONFIG.get("offload")
             mode_name = "none" if offload is None else offload.upper()
+            inner_batch_size = MemoryEstimator.estimate_batch_size(
+                seq_len, row_budget_mb, "tf_row", include_inputs=True, in_dim=self.col_embedder.embed_dim
+            )
+            inner = min(max(1, inner_batch_size), 50000)
             print(
-                f"\nBatch memory budget: {budget_mb / 1024:.2f}GB ({budget_mb:.0f}MB static budget), "
-                f"seq_len: {seq_len}, row batch sized for the tf_col output: {row_chunk_size}"
+                f"\nBatch memory budget: {row_budget_mb / 1024:.2f}GB ({row_budget_mb:.0f}MB static budget), "
+                f"seq_len: {seq_len}, estimated batch size for tf_row: {inner}"
             )
             print(
                 f"Offload request: mode={mode_name}, output size: {output_mb / 1024:.2f}GB "
                 f"(repeat=1), device budget: {row_budget_mb / 1024:.2f}GB"
             )
-            inner_batch_size = MemoryEstimator.estimate_batch_size(
-                seq_len, row_budget_mb, "tf_row", include_inputs=True, in_dim=self.col_embedder.embed_dim
-            )
-            inner = min(max(1, inner_batch_size), 50000)
-            print(f"Row batches: batch size {inner}, {num_batches} batches over {T} rows")
             print(f"tf_col row batches: batch size {row_chunk_size}, {num_batches} batches over {T} rows")
 
         def row_batches():
@@ -569,8 +566,7 @@ class TabICL(nn.Module):
         group = col_embedder.feature_group
         if group:
             size = col_embedder.feature_group_size
-            mode = "same" if group is True else group
-            if mode != "same":
+            if group is not True and group != "same":
                 tokens = (H + (size - H % size) % size) // size
         tokens += col_embedder.reserve_cls_tokens
         E = col_embedder.embed_dim
