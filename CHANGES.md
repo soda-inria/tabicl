@@ -11,6 +11,11 @@ Behavior Changes
   `offload_mode` selects, sizes its batches from `memory_budget_mb` and will
   fail if system resources are insufficient for this configuration.
 
+- With `memory_profile="low"`, the row batch of the column-embedding pass is
+  the largest row count whose column embeddings fit `memory_budget_mb`, and
+  the row-interaction pass re-batches the rows of each batch under
+  `memory_budget_mb`.
+
 API changes
 -----------
 

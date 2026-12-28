@@ -356,15 +356,18 @@ def test_row_chunking_limits_rows_per_pass(monkeypatch):
     assert n_rows == [7, 7, 1, 5, 7, 7, 1, 5]
 
 
-def test_derive_row_chunk_size_follows_tf_row_estimate():
-    """The derived row batch inverts the tf_row estimate and shrinks with the row budget."""
+def test_derive_row_chunk_size_limits_tf_col_output():
+    """The derived row batch is the largest whose column embeddings fit the column-pass budget."""
     model = TabICL().eval()
     X = torch.randn(4, 1, 1600)
     chunk = model._derive_row_chunk_size(X, InferenceConfig())
-    assert chunk == 23
+    assert chunk == 326
 
-    smaller = model._derive_row_chunk_size(X, InferenceConfig(ROW_CONFIG={"memory_budget_mb": 512.0}))
-    assert smaller == 9
+    smaller = model._derive_row_chunk_size(X, InferenceConfig(COL_CONFIG={"memory_budget_mb": 512.0}))
+    assert smaller == 163
+
+    unchanged = model._derive_row_chunk_size(X, InferenceConfig(ROW_CONFIG={"memory_budget_mb": 512.0}))
+    assert unchanged == 326
 
 
 @pytest.mark.parametrize("case", ["mixed_radix", "feature_shuffles", "embed_with_test"])

@@ -11,7 +11,6 @@ from .interaction import RowInteraction
 from .learning import ICLearning
 from .quantile_dist import QuantileToDistribution
 from .kv_cache import KVCache, MixedRadixColCache, TabICLCache
-from .inference import MemoryEstimator
 from .inference_config import InferenceConfig, MgrConfig
 
 
@@ -378,8 +377,10 @@ class TabICL(nn.Module):
         """Column-wise embedding -> row-wise interaction, a chunk of rows at a time.
 
         The column embeddings of shape (B, T, H+C, E) then only exist for
-        ``row_chunk_size`` rows. Rows are processed in the order they are
-        given, in chunks that never cross the train/test boundary.
+        ``row_chunk_size`` rows. The row interaction re-batches the rows of a
+        chunk under ``ROW_CONFIG.memory_budget_mb``. Rows are processed in the
+        order they are given, in chunks that never cross the train/test
+        boundary.
         ``col_cache`` holds the column embeddings of the train rows; with
         more classes than ``max_classes`` it is a ``MixedRadixColCache``
         holding one column cache per mixed-radix digit.
@@ -442,9 +443,7 @@ class TabICL(nn.Module):
             if feature_shuffles is not None:
                 embeddings = self.col_embedder.apply_feature_shuffles(embeddings[0].transpose(0, 1), feature_shuffles)
                 embeddings = embeddings.transpose(1, 2)  # (B, chunk, H+C, E)
-            chunk_repr = self.row_interactor(
-                embeddings, mgr_config=row_chunk_config, auto_batch=False
-            )  # (B, chunk, C*E)
+            chunk_repr = self.row_interactor(embeddings, mgr_config=row_chunk_config)  # (B, chunk, C*E)
             del embeddings
             return chunk_repr
 
@@ -457,10 +456,10 @@ class TabICL(nn.Module):
         )
         verbose = inference_config.ROW_CONFIG.get("verbose", False)
         if verbose:
-            # The row batches are sized to fit the memory budget already, so
-            # report that plan in the lines the manager prints for an
-            # auto-batched pass.
-            budget_mb = inference_config.ROW_CONFIG.memory_budget_mb
+            # Report the row batches of both passes in the lines the manager
+            # prints for an auto-batched pass.
+            budget_mb = inference_config.COL_CONFIG.get("memory_budget_mb")
+            row_budget_mb = inference_config.ROW_CONFIG.get("memory_budget_mb")
             group = self.col_embedder.feature_group
             num_cols = H
             if group:
@@ -482,13 +481,17 @@ class TabICL(nn.Module):
             mode_name = "none" if offload is None else offload.upper()
             print(
                 f"\nBatch memory budget: {budget_mb / 1024:.2f}GB ({budget_mb:.0f}MB static budget), "
-                f"seq_len: {seq_len}, estimated batch size for tf_row: {B * row_chunk_size}"
+                f"seq_len: {seq_len}, row batch sized for the tf_col output: {row_chunk_size}"
             )
             print(
                 f"Offload request: mode={mode_name}, output size: {output_mb / 1024:.2f}GB "
-                f"(repeat=1), device budget: {budget_mb / 1024:.2f}GB"
+                f"(repeat=1), device budget: {row_budget_mb / 1024:.2f}GB"
             )
-            print(f"Row batches: batch size {row_chunk_size}, {num_batches} batches over {T} rows")
+            print(
+                f"Row batches: batch size {row_chunk_size}, {num_batches} batches over {T} rows, "
+                f"tf_row re-batches rows inside each batch under the {row_budget_mb:.0f}MB budget"
+            )
+            print(f"tf_col row batches: batch size {row_chunk_size}, {num_batches} batches over {T} rows")
 
         def row_batches():
             yield 0, first_end, y_train[:, :first_end] if train_size > 0 else None
@@ -548,28 +551,30 @@ class TabICL(nn.Module):
         )
 
     def _derive_row_chunk_size(self, X: Tensor, inference_config: InferenceConfig) -> int:
-        """Largest row batch whose estimated memory fits ``ROW_CONFIG.memory_budget_mb``.
+        """Largest row batch whose column embeddings fit ``COL_CONFIG.memory_budget_mb``.
 
-        The row-module pass runs on an input of batch ``B * chunk`` and
-        sequence length ``S``, where ``B`` is the number of tables and ``S``
-        the number of tokens per row; the chunk inverts that estimate. Within
-        each row batch the column-module pass column-batches its input under
-        its own budget, ``COL_CONFIG.memory_budget_mb``.
+        The column pass materialises one embedding tensor of shape
+        ``(B, chunk, tokens, E)`` for a row batch: ``B`` tables, ``tokens``
+        column tokens per row including the reserved class tokens, and ``E``
+        the embedding dimension. The chunk is the largest row count whose
+        tensor fits the column-pass budget at the input's element size. The
+        row interaction re-batches the rows of each chunk under
+        ``ROW_CONFIG.memory_budget_mb``.
         """
         B, _, H = X.shape
         col_embedder = self.col_embedder
-        S = H + col_embedder.reserve_cls_tokens
+        tokens = H
+        group = col_embedder.feature_group
+        if group:
+            size = col_embedder.feature_group_size
+            mode = "same" if group is True else group
+            if mode != "same":
+                tokens = (H + (size - H % size) % size) // size
+        tokens += col_embedder.reserve_cls_tokens
         E = col_embedder.embed_dim
-        target = inference_config.ROW_CONFIG.memory_budget_mb
-
-        bs_row = MemoryEstimator.estimate_batch_size(
-            seq_len=S,
-            target_memory=target,
-            enc_name="tf_row",
-            include_inputs=True,
-            in_dim=E,
-        )
-        return max(1, bs_row // B)
+        bytes_per_row = B * tokens * E * X.element_size()
+        budget_bytes = inference_config.COL_CONFIG.get("memory_budget_mb") * 1024**2
+        return max(1, int(budget_bytes // bytes_per_row))
 
     def _can_chunk_rows(self, y_train: Tensor, embed_with_test: bool = False) -> bool:
         """Whether the rows of this input can be embedded independently of each other.
