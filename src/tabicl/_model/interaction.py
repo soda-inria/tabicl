@@ -9,7 +9,7 @@ from torch import nn, Tensor
 from torch.utils.checkpoint import checkpoint
 
 from .encoders import Encoder
-from .inference import InferenceManager
+from .inference import DiskTensor, InferenceManager
 from .inference_config import MgrConfig, InferenceConfig
 
 
@@ -212,7 +212,9 @@ class RowInteraction(nn.Module):
 
         return representations  # (B, T, C*E)
 
-    def _inference_forward(self, embeddings: Tensor, mgr_config: MgrConfig = None) -> Tensor:
+    def _inference_forward(
+        self, embeddings: Tensor, mgr_config: MgrConfig = None, auto_batch: bool = True
+    ) -> Tensor:
         """Transform feature embeddings into row representations for inference.
 
         Parameters
@@ -227,6 +229,10 @@ class RowInteraction(nn.Module):
 
         mgr_config : MgrConfig, default=None
             Configuration for InferenceManager.
+
+        auto_batch : bool, default=True
+            Whether the manager sizes its batches from the memory budget. Set to
+            False when the caller has already sized the input to fit the budget.
 
         Returns
         -------
@@ -247,12 +253,53 @@ class RowInteraction(nn.Module):
             embeddings = embeddings.detach()
         embeddings[:, :, : self.num_cls] = cls_tokens.to(embeddings.device)
         representations = self.inference_mgr(
-            self._aggregate_embeddings, inputs=OrderedDict([("embeddings", embeddings)])
+            self._aggregate_embeddings,
+            inputs=OrderedDict([("embeddings", embeddings)]),
+            auto_batch=auto_batch,
         )
 
         return representations  # (B, T, C*E)
 
-    def forward(self, embeddings: Tensor, d: Optional[Tensor] = None, mgr_config: MgrConfig = None) -> Tensor:
+    def allocate_representations(self, B: int, T: int, dtype: torch.dtype, mgr_config: MgrConfig = None) -> Tensor:
+        """Allocate row representations to be filled by several inference calls.
+
+        They are stored in the tier that ``offload`` of ``mgr_config`` names.
+
+        Parameters
+        ----------
+        B : int
+            Number of tables.
+
+        T : int
+            Number of rows.
+
+        dtype : torch.dtype
+            Data type of the representations.
+
+        mgr_config : MgrConfig, default=None
+            Configuration for InferenceManager.
+
+        Returns
+        -------
+        Tensor
+            Uninitialized row representations of shape (B, T, C*E).
+        """
+        if mgr_config is None:
+            mgr_config = InferenceConfig().ROW_CONFIG
+        self.inference_mgr.configure(**mgr_config)
+
+        out, _ = self.inference_mgr._allocate_output_buffer(
+            self.inference_mgr.offload_mode, (B, T, self.num_cls * self.embed_dim), dtype
+        )
+        return out.tensor if isinstance(out, DiskTensor) else out
+
+    def forward(
+        self,
+        embeddings: Tensor,
+        d: Optional[Tensor] = None,
+        mgr_config: MgrConfig = None,
+        auto_batch: bool = True,
+    ) -> Tensor:
         """Transform feature embeddings into row representations.
 
         Parameters
@@ -271,6 +318,11 @@ class RowInteraction(nn.Module):
         mgr_config : MgrConfig, default=None
             Configuration for InferenceManager. Used only in inference mode.
 
+        auto_batch : bool, default=True
+            Whether the manager sizes its batches from the memory budget. Used
+            only in inference mode; set to False when the caller has already
+            sized the input to fit the budget.
+
         Returns
         -------
         Tensor
@@ -280,6 +332,6 @@ class RowInteraction(nn.Module):
         if self.training:
             representations = self._train_forward(embeddings, d)
         else:
-            representations = self._inference_forward(embeddings, mgr_config)
+            representations = self._inference_forward(embeddings, mgr_config, auto_batch=auto_batch)
 
         return representations  # (B, T, C*E)

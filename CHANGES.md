@@ -11,6 +11,11 @@ Behavior Changes
   `offload_mode` selects, sizes its batches from `memory_budget_mb` and will
   fail if system resources are insufficient for this configuration.
 
+- With `memory_profile="low"`, the row batch of the column-embedding pass is
+  the largest row count whose column embeddings fit `memory_budget_mb`, and
+  the row-interaction pass re-batches the rows of each batch under
+  `memory_budget_mb`.
+
 API changes
 -----------
 
@@ -47,6 +52,10 @@ API changes
   transformers during inference, not their outputs. Those can be moved to
   another storage with `offload_mode`, taking further pressure off device
   memory.
+
+- `memory_profile` is a new top-level parameter of `TabICLClassifier` and
+  `TabICLRegressor`, defaulting to `"normal"`. `"low"` lowers peak memory on
+  large tables at the cost of roughly 50% more compute time.
 
 - A sequence whose single element is estimated to exceed `memory_budget_mb` runs in
   one-element batches and emits a `RuntimeWarning`.

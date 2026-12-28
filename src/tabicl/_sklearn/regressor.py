@@ -159,6 +159,11 @@ class TabICLRegressor(RegressorMixin, TabICLBaseEstimator):
         inference, not their outputs. Those can be moved to another storage with
         ``offload_mode``, taking further pressure off device memory.
 
+    memory_profile : {"normal", "low"}, default="normal"
+        Compute-time and peak-memory trade-off of the inference passes.
+        "normal" processes all rows in a single pass. "low" lowers peak
+        memory on large tables at the cost of roughly 50% more compute time.
+
     offload_mode : Optional[str], default=None
         Storage tier for column-wise embedding outputs during inference.
         Column-wise embedding produces a large tensor of shape
@@ -281,6 +286,7 @@ class TabICLRegressor(RegressorMixin, TabICLBaseEstimator):
         use_amp: bool | str = "auto",
         use_fa3: bool | str = "auto",
         memory_budget_mb: int = 1024,
+        memory_profile: str = "normal",
         offload_mode: Optional[str] = None,
         disk_offload_dir: Optional[str] = None,
         random_state: int | None = 42,
@@ -301,6 +307,7 @@ class TabICLRegressor(RegressorMixin, TabICLBaseEstimator):
         self.use_amp = use_amp
         self.use_fa3 = use_fa3
         self.memory_budget_mb = memory_budget_mb
+        self.memory_profile = memory_profile
         self.offload_mode = offload_mode
         self.disk_offload_dir = disk_offload_dir
         self.n_jobs = n_jobs
@@ -409,6 +416,9 @@ class TabICLRegressor(RegressorMixin, TabICLBaseEstimator):
             Fitted regressor instance.
         """
 
+        if self.memory_profile not in ("normal", "low"):
+            raise ValueError(f"memory_profile must be 'normal' or 'low', got {self.memory_profile!r}")
+
         if y is None:
             raise ValueError("This regressor requires y to be passed, but the target y is None.")
 
@@ -498,6 +508,7 @@ class TabICLRegressor(RegressorMixin, TabICLBaseEstimator):
                         store_cache=True,
                         cache_mode=self.cache_mode_,
                         inference_config=self.inference_config_,
+                        memory_profile=self.memory_profile,
                     )
                 caches.append(self.model_._cache)
                 self.model_.clear_cache()
@@ -560,6 +571,7 @@ class TabICLRegressor(RegressorMixin, TabICLBaseEstimator):
                         output_type=output_type,
                         alphas=alphas,
                         inference_config=self.inference_config_,
+                        memory_profile=self.memory_profile,
                     )
                 if isinstance(out, dict):
                     for key in output_type:
@@ -630,6 +642,7 @@ class TabICLRegressor(RegressorMixin, TabICLBaseEstimator):
                         alphas=alphas,
                         cache=cache_subset,
                         inference_config=self.inference_config_,
+                        memory_profile=self.memory_profile,
                     )
                 if isinstance(out, dict):
                     for key in output_type:

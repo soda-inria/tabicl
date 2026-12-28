@@ -73,6 +73,25 @@ def test_offload_mode_defaults_to_none_and_deprecates_auto():
     assert config.offload is None
 
 
+def test_memory_profile_validation():
+    """``memory_profile`` defaults to normal, is stored in ``__init__``, and fit rejects other values."""
+    assert TabICLClassifier().memory_profile == "normal"
+    assert TabICLRegressor().memory_profile == "normal"
+    assert TabICLClassifier(memory_profile="low").memory_profile == "low"
+    assert TabICLRegressor(memory_profile="low").memory_profile == "low"
+
+    # sklearn estimators only validate their parameters in fit, not in __init__.
+    X_clf, y_clf = make_classification(
+        n_samples=10, n_features=4, n_informative=2, n_redundant=0, random_state=0
+    )
+    X_reg, y_reg = make_regression(n_samples=10, n_features=2, random_state=0)
+    for cls, X, y in ((TabICLClassifier, X_clf, y_clf), (TabICLRegressor, X_reg, y_reg)):
+        est = cls(memory_profile="fast")
+        assert est.memory_profile == "fast"
+        with pytest.raises(ValueError, match="memory_profile"):
+            est.fit(X, y)
+
+
 def test_all_nan_column():
     """An all-NaN feature column must not break fit or predict_proba (gh-147)."""
     X, y = make_classification(n_samples=50, n_features=5, random_state=42)
