@@ -110,7 +110,7 @@ class TabICLUnsupervised(BaseEstimator):
         self.batch_size = batch_size
         self.random_state = random_state
         self.device = device
-        self.estimator_params = estimator_params or {}
+        self.estimator_params = estimator_params
 
     def __sklearn_tags__(self):
         tags = super().__sklearn_tags__()
@@ -122,7 +122,7 @@ class TabICLUnsupervised(BaseEstimator):
     def _estimator_kwargs(self) -> dict:
         """Keyword arguments shared by all inner TabICL estimators."""
         return {
-            **self.estimator_params,
+            **(self.estimator_params or {}),
             "n_estimators": self.n_estimators,
             "batch_size": self.batch_size,
             "kv_cache": False,
